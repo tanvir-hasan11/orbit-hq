@@ -1,0 +1,294 @@
+{
+  "entities": {
+    "Directive": {
+      "title": "Directive",
+      "description": "An executive directive issued through the ORBIT HQ CEO Command Center and executed by real AI agents.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["running", "awaiting_approval", "completed", "rejected", "failed"]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "ceoSummary": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "departmentsInvolved": {
+          "type": "array",
+          "description": "Up to 8 department IDs engaged for this directive."
+        },
+        "totalTokens": {
+          "type": "integer"
+        },
+        "estimatedCostUsd": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "prompt", "status", "provider", "model", "ceoSummary", "departmentsInvolved", "totalTokens", "estimatedCostUsd", "createdAt", "updatedAt"]
+    },
+    "AgentMemory": {
+      "title": "AgentMemory",
+      "description": "An episodic memory entry persisted for a specific AI employee after executing real work.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "employeeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "directiveId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "category": {
+          "type": "string",
+          "enum": ["deliverable", "decision", "handoff", "instruction", "meeting"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "employeeId", "directiveId", "summary", "category", "createdAt"]
+    },
+    "ApprovalRecord": {
+      "title": "ApprovalRecord",
+      "description": "A human-in-the-loop executive approval gate record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "directiveId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestedByEmployeeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actionTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "riskLevel": {
+          "type": "string",
+          "enum": ["medium", "high", "critical"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "decisionNote": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "directiveId", "requestedByEmployeeId", "actionTitle", "rationale", "riskLevel", "status", "decisionNote", "createdAt", "updatedAt"]
+    },
+    "UsageRecord": {
+      "title": "UsageRecord",
+      "description": "A real LLM invocation token and cost ledger record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "directiveId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "employeeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "departmentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "promptTokens": {
+          "type": "integer"
+        },
+        "completionTokens": {
+          "type": "integer"
+        },
+        "totalTokens": {
+          "type": "integer"
+        },
+        "estimatedCostUsd": {
+          "type": "number"
+        },
+        "latencyMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "directiveId", "employeeId", "departmentId", "provider", "model", "promptTokens", "completionTokens", "totalTokens", "estimatedCostUsd", "latencyMs", "createdAt"]
+    },
+    "ScheduledWorkflow": {
+      "title": "ScheduledWorkflow",
+      "description": "A recurring or on-demand scheduled executive workflow.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 4000
+        },
+        "cadence": {
+          "type": "string",
+          "enum": ["manual", "every_5m", "every_15m", "hourly", "daily"]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "requireApprovalGate": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "prompt", "cadence", "provider", "model", "requireApprovalGate", "enabled", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/directives/{directiveId}": {
+      "schema": { "$ref": "#/entities/Directive" },
+      "description": "User-owned executive directives and synthesized outputs."
+    },
+    "/agentMemories/{memoryId}": {
+      "schema": { "$ref": "#/entities/AgentMemory" },
+      "description": "User-owned episodic memories for individual AI employees."
+    },
+    "/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/ApprovalRecord" },
+      "description": "User-owned human-in-the-loop approval records."
+    },
+    "/usageRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/UsageRecord" },
+      "description": "Immutable append-only token and cost telemetry records."
+    },
+    "/scheduledWorkflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/ScheduledWorkflow" },
+      "description": "User-owned recurring autonomous executive workflows."
+    }
+  }
+}

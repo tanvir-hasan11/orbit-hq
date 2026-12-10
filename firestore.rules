@@ -1,0 +1,232 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwnerOf(data) {
+      return isVerifiedUser() && data.ownerId == request.auth.uid;
+    }
+
+    // Validation Blueprint: Directive
+    function isValidDirective(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'prompt', 'status', 'provider', 'model',
+          'ceoSummary', 'departmentsInvolved', 'totalTokens', 'estimatedCostUsd',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'prompt', 'status', 'provider', 'model',
+          'ceoSummary', 'departmentsInvolved', 'totalTokens', 'estimatedCostUsd',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 4000
+        && data.status is string && data.status in ['running', 'awaiting_approval', 'completed', 'rejected', 'failed']
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && data.ceoSummary is string && data.ceoSummary.size() <= 12000
+        && data.departmentsInvolved is list && data.departmentsInvolved.size() <= 8
+        && (data.departmentsInvolved.size() == 0 || (data.departmentsInvolved[0] is string && data.departmentsInvolved[0].size() <= 32))
+        && data.totalTokens is int && data.totalTokens >= 0 && data.totalTokens <= 10000000
+        && data.estimatedCostUsd is number && data.estimatedCostUsd >= 0 && data.estimatedCostUsd <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: AgentMemory
+    function isValidAgentMemory(data) {
+      return data.keys().hasAll(['ownerId', 'employeeId', 'directiveId', 'summary', 'category', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'employeeId', 'directiveId', 'summary', 'category', 'createdAt'])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 64 && data.employeeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.directiveId is string && isValidId(data.directiveId)
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 2000
+        && data.category is string && data.category in ['deliverable', 'decision', 'handoff', 'instruction', 'meeting']
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: ApprovalRecord
+    function isValidApprovalRecord(data) {
+      return data.keys().hasAll([
+          'ownerId', 'directiveId', 'requestedByEmployeeId', 'actionTitle',
+          'rationale', 'riskLevel', 'status', 'decisionNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'directiveId', 'requestedByEmployeeId', 'actionTitle',
+          'rationale', 'riskLevel', 'status', 'decisionNote', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.directiveId is string && isValidId(data.directiveId)
+        && data.requestedByEmployeeId is string && data.requestedByEmployeeId.size() >= 1 && data.requestedByEmployeeId.size() <= 64 && data.requestedByEmployeeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.actionTitle is string && data.actionTitle.size() >= 1 && data.actionTitle.size() <= 200
+        && data.rationale is string && data.rationale.size() >= 1 && data.rationale.size() <= 2000
+        && data.riskLevel is string && data.riskLevel in ['medium', 'high', 'critical']
+        && data.status is string && data.status in ['pending', 'approved', 'rejected']
+        && data.decisionNote is string && data.decisionNote.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: UsageRecord
+    function isValidUsageRecord(data) {
+      return data.keys().hasAll([
+          'ownerId', 'directiveId', 'employeeId', 'departmentId', 'provider', 'model',
+          'promptTokens', 'completionTokens', 'totalTokens', 'estimatedCostUsd', 'latencyMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'directiveId', 'employeeId', 'departmentId', 'provider', 'model',
+          'promptTokens', 'completionTokens', 'totalTokens', 'estimatedCostUsd', 'latencyMs', 'createdAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.directiveId is string && isValidId(data.directiveId)
+        && data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 64 && data.employeeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.departmentId is string && data.departmentId.size() >= 1 && data.departmentId.size() <= 32 && data.departmentId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && data.promptTokens is int && data.promptTokens >= 0 && data.promptTokens <= 2000000
+        && data.completionTokens is int && data.completionTokens >= 0 && data.completionTokens <= 2000000
+        && data.totalTokens is int && data.totalTokens >= 0 && data.totalTokens <= 4000000
+        && data.estimatedCostUsd is number && data.estimatedCostUsd >= 0 && data.estimatedCostUsd <= 500
+        && data.latencyMs is int && data.latencyMs >= 0 && data.latencyMs <= 600000
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: ScheduledWorkflow
+    function isValidScheduledWorkflow(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'prompt', 'cadence', 'provider', 'model',
+          'requireApprovalGate', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'prompt', 'cadence', 'provider', 'model',
+          'requireApprovalGate', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.prompt is string && data.prompt.size() >= 4 && data.prompt.size() <= 4000
+        && data.cadence is string && data.cadence in ['manual', 'every_5m', 'every_15m', 'hourly', 'daily']
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 40
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 80
+        && data.requireApprovalGate is bool
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection: directives
+    match /directives/{directiveId} {
+      allow get: if isVerifiedUser() && isValidId(directiveId) && isOwnerOf(existing());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(directiveId)
+        && isValidDirective(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(directiveId)
+        && isValidDirective(incoming())
+        && isOwnerOf(existing())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status in ['running', 'awaiting_approval']
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'ceoSummary', 'departmentsInvolved', 'totalTokens', 'estimatedCostUsd', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(directiveId) && isOwnerOf(existing());
+    }
+
+    // Collection: agentMemories (append-only episodic memory)
+    match /agentMemories/{memoryId} {
+      allow get: if isVerifiedUser() && isValidId(memoryId) && isOwnerOf(existing());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(memoryId)
+        && isValidAgentMemory(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(memoryId) && isOwnerOf(existing());
+    }
+
+    // Collection: approvals
+    match /approvals/{approvalId} {
+      allow get: if isVerifiedUser() && isValidId(approvalId) && isOwnerOf(existing());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(approvalId)
+        && isValidApprovalRecord(incoming())
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(approvalId)
+        && isValidApprovalRecord(incoming())
+        && isOwnerOf(existing())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decisionNote', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Collection: usageRecords (immutable API cost & token audit ledger)
+    match /usageRecords/{recordId} {
+      allow get: if isVerifiedUser() && isValidId(recordId) && isOwnerOf(existing());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(recordId)
+        && isValidUsageRecord(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Collection: scheduledWorkflows
+    match /scheduledWorkflows/{workflowId} {
+      allow get: if isVerifiedUser() && isValidId(workflowId) && isOwnerOf(existing());
+      allow list: if isVerifiedUser() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(workflowId)
+        && isValidScheduledWorkflow(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(workflowId)
+        && isValidScheduledWorkflow(incoming())
+        && isOwnerOf(existing())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'cadence', 'requireApprovalGate', 'updatedAt']);
+      allow delete: if isVerifiedUser() && isValidId(workflowId) && isOwnerOf(existing());
+    }
+  }
+}

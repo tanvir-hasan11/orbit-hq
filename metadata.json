@@ -1,0 +1,8 @@
+{
+  "name": "Remix ORBIT HQ",
+  "description": "Interactive Isometric 2.5D AI Virtual Office with 104 autonomous AI employees across 8 departments, real-time WebSocket orchestration, CEO Command Center, human-in-the-loop approvals, and API cost analytics.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
