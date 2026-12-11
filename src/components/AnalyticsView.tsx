@@ -83,6 +83,37 @@ export function AnalyticsView({
 
   const maxDeptTokens = Math.max(1, ...deptRows.map((r) => r.tokens));
 
+  const providerBenchmarks = useMemo(() => {
+    const grouped = new Map<
+      string,
+      {
+        provider: string;
+        model: string;
+        calls: number;
+        tokens: number;
+        costUsd: number;
+        totalLatency: number;
+      }
+    >();
+    for (const u of usageLedger) {
+      const key = `${u.provider}::${u.model}`;
+      const cur = grouped.get(key) ?? {
+        provider: providers.find((p) => p.id === u.provider)?.name ?? u.provider,
+        model: u.model,
+        calls: 0,
+        tokens: 0,
+        costUsd: 0,
+        totalLatency: 0,
+      };
+      cur.calls += 1;
+      cur.tokens += u.totalTokens;
+      cur.costUsd += u.estimatedCostUsd;
+      cur.totalLatency += u.latencyMs;
+      grouped.set(key, cur);
+    }
+    return Array.from(grouped.values()).sort((a, b) => b.tokens - a.tokens);
+  }, [usageLedger, providers]);
+
   const filteredLedger = useMemo(() => {
     const q = ledgerQuery.trim().toLowerCase();
     if (!q) return usageLedger;
@@ -220,6 +251,56 @@ export function AnalyticsView({
           </p>
         </div>
       </div>
+
+      {/* FinOps Provider & Model Benchmark */}
+      {providerBenchmarks.length > 0 && (
+        <section className="min-w-0 bg-[#141820] border border-white/[0.08] rounded-xl p-3.5 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-sm font-semibold text-zinc-200">
+              Provider & Model FinOps Benchmark
+            </h2>
+            <span className="text-[11px] font-mono text-zinc-500">
+              {providerBenchmarks.length} active routes
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-white/[0.08] text-zinc-400">
+                  <th className="py-2 pr-3 font-medium">Provider / Model</th>
+                  <th className="py-2 px-3 font-medium text-right">Calls</th>
+                  <th className="py-2 px-3 font-medium text-right">Avg Latency</th>
+                  <th className="py-2 px-3 font-medium text-right">Tokens</th>
+                  <th className="py-2 pl-3 font-medium text-right">Cost / 1K tok</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {providerBenchmarks.map((row) => {
+                  const avgLat = Math.round(row.totalLatency / Math.max(1, row.calls));
+                  const per1k = row.tokens > 0 ? (row.costUsd / row.tokens) * 1000 : 0;
+                  return (
+                    <tr key={`${row.provider}-${row.model}`} className="text-zinc-200">
+                      <td className="py-2 pr-3 font-mono text-[11px]">
+                        <span className="text-zinc-400">{row.provider}</span> · {row.model}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">{row.calls}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-zinc-300">
+                        {avgLat.toLocaleString()} ms
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">
+                        {row.tokens.toLocaleString()}
+                      </td>
+                      <td className="py-2 pl-3 text-right font-mono tabular-nums text-emerald-300">
+                        ${per1k.toFixed(4)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Mobile Section Switcher (< md) so narrow phones stay clean and fast to scan */}
       <div className="md:hidden grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#141820] border border-white/[0.08]">

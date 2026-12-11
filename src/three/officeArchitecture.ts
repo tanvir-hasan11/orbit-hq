@@ -14,8 +14,9 @@ export interface OfficeArchitectureHandle {
   group: THREE.Group;
   holoCoreGroup: THREE.Group;
   holoRingMesh: THREE.Mesh;
+  interactiveHotspots: THREE.Object3D[];
   setMood: (mood: LightingMoodId) => void;
-  update: (elapsed: number, conferenceActive: boolean) => void;
+  update: (elapsed: number, conferenceActive: boolean, hasActiveWork?: boolean) => void;
   dispose: () => void;
 }
 
@@ -130,6 +131,7 @@ export function buildOfficeArchitecture(
   const group = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
+  const interactiveHotspots: THREE.Object3D[] = [];
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     geometries.push(g);
@@ -205,6 +207,34 @@ export function buildOfficeArchitecture(
   skyDome.renderOrder = -10;
   group.add(skyDome);
 
+  // Soft drifting penthouse skyline clouds
+  const cloudGroup = new THREE.Group();
+  const cloudMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xdbe6f6,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+    })
+  );
+  const cloudPuffGeo = trackGeo(new THREE.SphereGeometry(6.5, 10, 8));
+  for (let c = 0; c < 10; c++) {
+    const angle = (c / 10) * Math.PI * 2;
+    const radius = 128 + (c % 3) * 14;
+    const y = 32 + (c % 4) * 4.5;
+    for (let p = 0; p < 3; p++) {
+      const puff = new THREE.Mesh(cloudPuffGeo, cloudMat);
+      puff.position.set(
+        Math.cos(angle) * radius + (p - 1) * 6.8,
+        y + (p === 1 ? 1.8 : 0),
+        Math.sin(angle) * radius + (p - 1) * 3.4
+      );
+      puff.scale.set(2.4 - Math.abs(p - 1) * 0.5, 0.42, 1.3);
+      cloudGroup.add(puff);
+    }
+  }
+  group.add(cloudGroup);
+
   // =========================================================================
   // SHARED WARM LUXURY ARCHITECTURAL PBR MATERIALS (WITH BUMP + ROUGHNESS MAPS)
   // =========================================================================
@@ -217,26 +247,30 @@ export function buildOfficeArchitecture(
   );
 
   const mainFloorMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.slateFloorMap,
-      bumpMap: textures.slateFloorBumpMap,
-      bumpScale: 0.025,
+      normalMap: textures.slateFloorNormalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
       roughnessMap: textures.slateFloorRoughnessMap,
-      roughness: 0.76,
+      roughness: 0.72,
       metalness: 0.06,
-      envMapIntensity: 0.55,
+      clearcoat: isSoftwareGl ? 0 : 0.24,
+      clearcoatRoughness: 0.28,
+      envMapIntensity: 0.65,
     })
   );
 
   const walnutFloorMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.walnutFloorMap,
-      bumpMap: textures.walnutFloorBumpMap,
-      bumpScale: 0.03,
+      normalMap: textures.walnutFloorNormalMap,
+      normalScale: new THREE.Vector2(0.5, 0.5),
       roughnessMap: textures.walnutFloorRoughnessMap,
-      roughness: 0.68,
+      roughness: 0.62,
       metalness: 0.05,
-      envMapIntensity: 0.58,
+      clearcoat: isSoftwareGl ? 0 : 0.36,
+      clearcoatRoughness: 0.22,
+      envMapIntensity: 0.68,
     })
   );
 
@@ -276,36 +310,41 @@ export function buildOfficeArchitecture(
   const glassMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: 0xd4e9fc,
-      roughness: 0.06,
+      roughness: 0.05,
       metalness: 0.04,
+      ior: 1.5,
+      reflectivity: 0.9,
       transparent: true,
       opacity: isSoftwareGl ? 0.17 : 0.19,
       depthWrite: false,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.06,
-      envMapIntensity: 1.35,
+      clearcoatRoughness: 0.05,
+      envMapIntensity: 1.45,
     })
   );
 
   const oakDeskMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.oakDeskMap,
-      bumpMap: textures.oakDeskBumpMap,
-      bumpScale: 0.018,
+      normalMap: textures.oakDeskNormalMap,
+      normalScale: new THREE.Vector2(0.35, 0.35),
       color: 0xffffff,
-      roughness: 0.42,
-      metalness: 0.05,
+      roughness: 0.38,
+      metalness: 0.04,
+      envMapIntensity: 0.62,
     })
   );
 
   const walnutFurnitureMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       map: textures.walnutFloorMap,
-      bumpMap: textures.walnutFloorBumpMap,
-      bumpScale: 0.022,
+      normalMap: textures.walnutFloorNormalMap,
+      normalScale: new THREE.Vector2(0.4, 0.4),
       color: 0x9c7455,
-      roughness: 0.34,
-      metalness: 0.08,
+      roughness: 0.32,
+      metalness: 0.06,
+      clearcoat: isSoftwareGl ? 0 : 0.28,
+      clearcoatRoughness: 0.26,
     })
   );
 
@@ -322,34 +361,42 @@ export function buildOfficeArchitecture(
   const mossWallMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.mossWallMap,
-      bumpMap: textures.mossWallBumpMap,
-      bumpScale: 0.08,
+      normalMap: textures.mossWallNormalMap,
+      normalScale: new THREE.Vector2(0.7, 0.7),
       roughness: 0.92,
       metalness: 0.02,
     })
   );
 
   const chairFabricMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       color: 0x343d4e,
       roughness: 0.84,
-      metalness: 0.04,
+      metalness: 0.03,
+      sheen: isSoftwareGl ? 0 : 0.35,
+      sheenRoughness: 0.78,
+      sheenColor: new THREE.Color(0x64748b),
     })
   );
 
   const execLeatherMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       color: 0x4b3428,
-      roughness: 0.42,
-      metalness: 0.08,
+      roughness: 0.4,
+      metalness: 0.06,
+      clearcoat: isSoftwareGl ? 0 : 0.35,
+      clearcoatRoughness: 0.38,
     })
   );
 
   const sofaFabricMat = trackMat(
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshPhysicalMaterial({
       color: 0x4b5669,
       roughness: 0.88,
       metalness: 0.02,
+      sheen: isSoftwareGl ? 0 : 0.4,
+      sheenRoughness: 0.82,
+      sheenColor: new THREE.Color(0x8b9bb4),
     })
   );
 
@@ -827,8 +874,8 @@ export function buildOfficeArchitecture(
       : trackMat(
           new THREE.MeshStandardMaterial({
             map: textures.carpetTileMap,
-            bumpMap: textures.carpetTileBumpMap,
-            bumpScale: 0.015,
+            normalMap: textures.carpetTileNormalMap,
+            normalScale: new THREE.Vector2(0.32, 0.32),
             color: new THREE.Color(dept.accentHex).lerp(new THREE.Color(0x525b6b), 0.78),
             roughness: 0.88,
             metalness: 0.02,
@@ -949,6 +996,9 @@ export function buildOfficeArchitecture(
       trackGeo(new THREE.BoxGeometry(signW, signH, 0.14)),
       [signBackingMat, signBackingMat, signBackingMat, signBackingMat, signFaceMat, signFaceMat]
     );
+    signBoard.userData.focusTarget = dept.id;
+    signBoard.layers.enable(1);
+    interactiveHotspots.push(signBoard);
     signGroup.add(signBoard);
 
     const rodGeo = trackGeo(new THREE.CylinderGeometry(0.028, 0.028, 1.55, 8));
@@ -1261,6 +1311,9 @@ export function buildOfficeArchitecture(
     [darkSteelMat, darkSteelMat, darkSteelMat, darkSteelMat, crSignMat, crSignMat]
   );
   crSign.position.set(crCx, crWallH + 1.05, crCz - crD / 2);
+  crSign.userData.focusTarget = 'conference';
+  crSign.layers.enable(1);
+  interactiveHotspots.push(crSign);
   group.add(crSign);
 
   // Hero Elliptical Walnut Conference Table
@@ -1853,14 +1906,100 @@ export function buildOfficeArchitecture(
   });
 
   // =========================================================================
-  // 8. CORRIDOR ARCHITECTURAL BRASS FLOOR INLAY STRIPS
+  // 8. CORRIDOR BRASS & WARM COVE INLAY STRIPS + FOYER GALLERY SCULPTURE
   // =========================================================================
-  const vCorridorGeo = trackGeo(new THREE.BoxGeometry(0.075, 0.014, OFFICE_DEPTH - 4));
+  const vCorridorGeo = trackGeo(new THREE.BoxGeometry(0.085, 0.014, OFFICE_DEPTH - 4));
+  const vGlowStripGeo = trackGeo(new THREE.BoxGeometry(0.035, 0.018, OFFICE_DEPTH - 4.4));
+  const warmCoveMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf7dca3,
+      emissive: new THREE.Color(0xdcb464),
+      emissiveIntensity: 0.72,
+      roughness: 0.25,
+      metalness: 0.3,
+    })
+  );
   for (const gx of [14.5, 26.5]) {
     const p = gridToWorld(gx, 16, _v);
     const strip = new THREE.Mesh(vCorridorGeo, brassMat);
     strip.position.set(p.x, 0.015, 0);
     group.add(strip);
+
+    const glow = new THREE.Mesh(vGlowStripGeo, warmCoveMat);
+    glow.position.set(p.x, 0.017, 0);
+    group.add(glow);
+  }
+
+  // Boutique Calacatta marble pedestal & brass kinetic sculpture at East-Center foyer
+  const galleryPos = gridToWorld(26.5, 16.5, new THREE.Vector3());
+  const plinthBase = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.68, 0.74, 0.88, 24)),
+    quartzMarbleMat
+  );
+  plinthBase.position.set(galleryPos.x + 0.15, 0.46, galleryPos.z);
+  plinthBase.castShadow = true;
+  plinthBase.receiveShadow = true;
+  group.add(plinthBase);
+
+  const plinthCap = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(0.7, 0.7, 0.06, 24)),
+    brassMat
+  );
+  plinthCap.position.set(galleryPos.x + 0.15, 0.92, galleryPos.z);
+  group.add(plinthCap);
+
+  const sculptureOuter = new THREE.Mesh(
+    trackGeo(new THREE.TorusGeometry(0.42, 0.045, 14, 36)),
+    brassMat
+  );
+  sculptureOuter.position.set(galleryPos.x + 0.15, 1.46, galleryPos.z);
+  sculptureOuter.rotation.set(0.25, 0.5, 0);
+  sculptureOuter.castShadow = true;
+  group.add(sculptureOuter);
+
+  const sculptureInner = new THREE.Mesh(
+    trackGeo(new THREE.OctahedronGeometry(0.2, 1)),
+    warmCoveMat
+  );
+  sculptureInner.position.set(galleryPos.x + 0.15, 1.46, galleryPos.z);
+  group.add(sculptureInner);
+
+  // Subtle floating architectural sunlight dust motes (skipped on software WebGL)
+  const dustCount = isSoftwareGl ? 0 : 140;
+  let dustPoints: THREE.Points | null = null;
+  let dustMat: THREE.PointsMaterial | null = null;
+  let dustBasePositions: Float32Array | null = null;
+  if (dustCount > 0) {
+    const dustGeo = trackGeo(new THREE.BufferGeometry());
+    const posArr = new Float32Array(dustCount * 3);
+    dustBasePositions = new Float32Array(dustCount * 3);
+    for (let i = 0; i < dustCount; i++) {
+      const px = (((i * 73) % 100) / 100 - 0.5) * (OFFICE_WIDTH * 0.88);
+      const py = 0.65 + (((i * 41) % 100) / 100) * 3.6;
+      const pz = (((i * 97) % 100) / 100 - 0.5) * (OFFICE_DEPTH * 0.85);
+      posArr[i * 3] = px;
+      posArr[i * 3 + 1] = py;
+      posArr[i * 3 + 2] = pz;
+      dustBasePositions[i * 3] = px;
+      dustBasePositions[i * 3 + 1] = py;
+      dustBasePositions[i * 3 + 2] = pz;
+    }
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    dustMat = trackMat(
+      new THREE.PointsMaterial({
+        map: textures.dustParticleMap,
+        color: 0xffe8c2,
+        size: 0.16,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        sizeAttenuation: true,
+      })
+    );
+    dustPoints = new THREE.Points(dustGeo, dustMat);
+    dustPoints.renderOrder = 6;
+    group.add(dustPoints);
   }
 
   const setMood = (mood: LightingMoodId) => {
@@ -1882,14 +2021,24 @@ export function buildOfficeArchitecture(
 
     warmPendantMat.emissiveIntensity = m.pendantEmissive;
     ceilingLightEmissiveMat.emissiveIntensity = m.ceilingEmissive;
+    if (dustMat) {
+      dustMat.color.setHex(m.sunbeamColor);
+      dustMat.opacity = mood === 'golden' ? 0.34 : mood === 'midnight' ? 0.16 : 0.22;
+    }
+    cloudMat.color.setHex(m.sunColor);
+    cloudMat.opacity = mood === 'midnight' ? 0.06 : mood === 'daylight' ? 0.18 : 0.13;
   };
 
   return {
     group,
     holoCoreGroup,
     holoRingMesh,
+    interactiveHotspots,
     setMood,
-    update: (elapsed: number, conferenceActive: boolean) => {
+    update: (elapsed: number, conferenceActive: boolean, hasActiveWork = false) => {
+      textures.updateAnimatedScreens(elapsed, hasActiveWork);
+      cloudGroup.rotation.y = elapsed * 0.008;
+
       const spinSpeed = conferenceActive ? 1.65 : 0.45;
       holoCore.rotation.y = elapsed * spinSpeed;
       holoCore.rotation.x = Math.sin(elapsed * 0.8) * 0.25;
@@ -1904,6 +2053,22 @@ export function buildOfficeArchitecture(
 
       // Subtle aviation beacon pulse on tall surrounding skyscrapers
       beaconMat.emissiveIntensity = 1.2 + Math.sin(elapsed * 2.2) * 0.8;
+      sculptureOuter.rotation.y = elapsed * 0.35;
+      sculptureInner.rotation.y = -elapsed * 0.55;
+
+      if (dustPoints && dustBasePositions) {
+        const attr = dustPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const arr = attr.array as Float32Array;
+        for (let i = 0; i < dustCount; i++) {
+          const phase = i * 0.73;
+          arr[i * 3] = dustBasePositions[i * 3] + Math.sin(elapsed * 0.28 + phase) * 0.35;
+          arr[i * 3 + 1] =
+            dustBasePositions[i * 3 + 1] + Math.cos(elapsed * 0.34 + phase * 1.3) * 0.22;
+          arr[i * 3 + 2] =
+            dustBasePositions[i * 3 + 2] + Math.sin(elapsed * 0.22 + phase * 0.8) * 0.3;
+        }
+        attr.needsUpdate = true;
+      }
     },
     dispose: () => {
       geometries.forEach((g) => g.dispose());

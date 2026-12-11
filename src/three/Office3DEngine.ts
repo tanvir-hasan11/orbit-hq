@@ -62,6 +62,7 @@ export interface Office3DOverlayFrame {
 
 interface Office3DEngineCallbacks {
   onSelectEmployee: (employeeId: string) => void;
+  onSelectLocation?: (location: DepartmentId | 'conference') => void;
   onOverlayFrame: (frame: Office3DOverlayFrame) => void;
   onContextLostChange?: (lost: boolean) => void;
 }
@@ -231,6 +232,7 @@ export class Office3DEngine {
   private speechBubbles: AgentSpeechBubble[] = [];
   private speakingIds = new Set<string>();
   private conferenceActive = false;
+  private hasActiveWork = false;
   private architectureBuilt = false;
 
   // Smooth damped camera transition state
@@ -263,8 +265,11 @@ export class Office3DEngine {
     const width = Math.max(container.clientWidth || 960, 1);
     const height = Math.max(container.clientHeight || 560, 1);
     const isNarrow = width < 768;
+    const isCoarsePointer =
+      typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+    const isMobileTier = isNarrow || isCoarsePointer;
 
-    // 1. Renderer setup (Three.js r160+ PBR + Software WebGL safe)
+    // 1. Renderer setup (Three.js r160+ PBR + Software WebGL & mobile GPU safe)
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
@@ -273,7 +278,7 @@ export class Office3DEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = MOOD_PALETTES.studio.exposure;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, isMobileTier ? 1.5 : 2)
     );
     this.renderer.setSize(width, height, false);
     this.renderer.domElement.style.width = '100%';
@@ -293,7 +298,7 @@ export class Office3DEngine {
     const roomEnv = new RoomEnvironment();
     this.envTex = pmremGenerator.fromScene(roomEnv, 0.04).texture;
     this.scene.environment = this.envTex;
-    this.scene.environmentIntensity = 0.42;
+    this.scene.environmentIntensity = 0.52;
     roomEnv.dispose();
     pmremGenerator.dispose();
 
@@ -335,17 +340,17 @@ export class Office3DEngine {
     this.keyLight = new THREE.DirectionalLight(init.keyColor, init.keyIntensity);
     this.keyLight.position.set(...init.keyPos);
     this.keyLight.castShadow = !this.isSoftwareGl;
-    this.keyLight.shadow.mapSize.width = isNarrow ? 1024 : 2048;
-    this.keyLight.shadow.mapSize.height = isNarrow ? 1024 : 2048;
+    this.keyLight.shadow.mapSize.width = isMobileTier ? 1024 : 2048;
+    this.keyLight.shadow.mapSize.height = isMobileTier ? 1024 : 2048;
     this.keyLight.shadow.camera.near = 6;
-    this.keyLight.shadow.camera.far = 145;
-    const shadowBound = 48;
+    this.keyLight.shadow.camera.far = 135;
+    const shadowBound = 40;
     this.keyLight.shadow.camera.left = -shadowBound;
     this.keyLight.shadow.camera.right = shadowBound;
     this.keyLight.shadow.camera.top = shadowBound;
     this.keyLight.shadow.camera.bottom = -shadowBound;
-    this.keyLight.shadow.bias = -0.0004;
-    this.keyLight.shadow.normalBias = 0.03;
+    this.keyLight.shadow.bias = -0.00035;
+    this.keyLight.shadow.normalBias = 0.025;
     this.scene.add(this.keyLight);
 
     this.rimLight = new THREE.DirectionalLight(init.rimColor, init.rimIntensity);
@@ -407,7 +412,7 @@ export class Office3DEngine {
     // 5. Procedural Textures & Avatar System
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createOfficeTexturePack(maxAniso);
-    this.avatarSystem = createEmployeeAvatarSystem(this.textures);
+    this.avatarSystem = createEmployeeAvatarSystem(this.textures, this.isSoftwareGl);
     this.scene.add(this.avatarSystem.group);
 
     this.raycaster.layers.set(1);
@@ -438,6 +443,7 @@ export class Office3DEngine {
       }
     }
 
+    this.hasActiveWork = employees.some((e) => e.status !== 'idle');
     this.avatarSystem.syncEmployees(employees);
   }
 
@@ -564,6 +570,19 @@ export class Office3DEngine {
     return null;
   }
 
+  private pickHotspotAt(clientX: number, clientY: number): DepartmentId | 'conference' | null {
+    const spots = this.architecture?.interactiveHotspots;
+    if (!spots || spots.length === 0) return null;
+    this.updateMouseNDC(clientX, clientY);
+    this.raycaster.setFromCamera(_rayMouse, this.camera);
+    const hits = this.raycaster.intersectObjects(spots, false);
+    if (hits.length > 0) {
+      const target = hits[0].object.userData.focusTarget as DepartmentId | 'conference' | undefined;
+      return target ?? null;
+    }
+    return null;
+  }
+
   private handlePointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     this.pointerDownX = e.clientX;
@@ -580,8 +599,9 @@ export class Office3DEngine {
     const hitId = this.pickEmployeeAt(e.clientX, e.clientY);
     if (hitId !== this.hoveredEmployeeId) {
       this.hoveredEmployeeId = hitId;
-      this.renderer.domElement.style.cursor = hitId ? 'pointer' : 'grab';
     }
+    const overInteractive = Boolean(hitId || this.pickHotspotAt(e.clientX, e.clientY));
+    this.renderer.domElement.style.cursor = overInteractive ? 'pointer' : 'grab';
   };
 
   private handlePointerUp = (e: PointerEvent) => {
@@ -597,6 +617,13 @@ export class Office3DEngine {
         this.avatarSystem.spawnRipple(actor.worldPos.x, actor.worldPos.z, 0xe8c47a);
       }
       this.callbacks.onSelectEmployee(hitId);
+      return;
+    }
+
+    const hotspot = this.pickHotspotAt(e.clientX, e.clientY);
+    if (hotspot) {
+      this.focusDepartment(hotspot);
+      this.callbacks.onSelectLocation?.(hotspot);
       return;
     }
 
@@ -857,7 +884,7 @@ export class Office3DEngine {
     this.controls.update();
 
     // Animate architecture & 104 articulated 3D employees
-    this.architecture?.update(elapsed, this.conferenceActive);
+    this.architecture?.update(elapsed, this.conferenceActive, this.hasActiveWork);
     this.avatarSystem.update(
       delta,
       elapsed,

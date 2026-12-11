@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { auth } from '../lib/firebase.ts';
 import type { EmployeeChatMessage, ModelProviderId } from '../shared/types.ts';
 
 export type LiveVoiceCallStatus = 'idle' | 'connecting' | 'live' | 'error';
@@ -85,7 +86,7 @@ interface BrowserSpeechRecognition {
 
 type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
-function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+export function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null;
   const w = window as unknown as {
     SpeechRecognition?: SpeechRecognitionCtor;
@@ -141,12 +142,161 @@ function base64Pcm16ToFloat32(base64: string): Float32Array {
   return out;
 }
 
+const CAPTURE_WORKLET_CODE = `
+class OrbitPcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buf = new Float32Array(2048);
+    this._offset = 0;
+  }
+  process(inputs) {
+    const input = inputs[0]?.[0];
+    if (!input) return true;
+    let i = 0;
+    while (i < input.length) {
+      const space = this._buf.length - this._offset;
+      const take = Math.min(space, input.length - i);
+      this._buf.set(input.subarray(i, i + take), this._offset);
+      this._offset += take;
+      i += take;
+      if (this._offset >= this._buf.length) {
+        const copy = this._buf.slice();
+        this.port.postMessage(copy, [copy.buffer]);
+        this._offset = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('orbit-pcm-capture', OrbitPcmCaptureProcessor);
+`;
+
+async function attachAudioCaptureNode(
+  ctx: AudioContext,
+  sourceNode: MediaStreamAudioSourceNode,
+  silentGain: GainNode,
+  onSamples: (samples: Float32Array) => void
+): Promise<AudioNode> {
+  if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+    const blob = new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    try {
+      await ctx.audioWorklet.addModule(url);
+      const workletNode = new AudioWorkletNode(ctx, 'orbit-pcm-capture');
+      workletNode.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        if (ev.data) onSamples(ev.data);
+      };
+      sourceNode.connect(workletNode);
+      workletNode.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      return workletNode;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // Fallback for older browsers without AudioWorklet
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  proc.onaudioprocess = (ev) => {
+    onSamples(ev.inputBuffer.getChannelData(0));
+  };
+  sourceNode.connect(proc);
+  proc.connect(silentGain);
+  silentGain.connect(ctx.destination);
+  return proc;
+}
+
 function stripMarkdownForSpeech(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/[*#`_~>]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/**
+ * Unlocks mobile Chrome / iOS Safari speechSynthesis autoplay synchronously inside a user tap gesture.
+ */
+export function unlockBrowserSpeechSynthesis(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+    const primer = new SpeechSynthesisUtterance(' ');
+    primer.volume = 0;
+    primer.rate = 10;
+    window.speechSynthesis.speak(primer);
+  } catch {
+    // Ignore unlock errors on unsupported browsers
+  }
+}
+
+/**
+ * Picks a safe browser speechSynthesis voice & language so missing locale packs don't silence audio.
+ */
+export function speakTextWithBrowserTts(
+  rawText: string,
+  callbacks: { onStart?: () => void; onEnd?: () => void } = {}
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    callbacks.onEnd?.();
+    return false;
+  }
+  const cleanText = stripMarkdownForSpeech(rawText).slice(0, 720);
+  if (!cleanText) {
+    callbacks.onEnd?.();
+    return false;
+  }
+
+  let finished = false;
+  let safetyTimer = 0;
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    if (safetyTimer) window.clearTimeout(safetyTimer);
+    callbacks.onEnd?.();
+  };
+
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(cleanText);
+    const hasBengali = /[\u0980-\u09FF]/.test(cleanText);
+    const voices = window.speechSynthesis.getVoices();
+    const bnVoice = voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
+    const enVoice = voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+
+    if (hasBengali && bnVoice) {
+      utter.lang = bnVoice.lang || 'bn-BD';
+      utter.voice = bnVoice;
+    } else if (!hasBengali && enVoice) {
+      utter.lang = enVoice.lang || 'en-US';
+      utter.voice = enVoice;
+    } else {
+      utter.lang = hasBengali ? 'bn-BD' : 'en-US';
+    }
+    utter.rate = 1.02;
+
+    callbacks.onStart?.();
+    utter.onend = done;
+    utter.onerror = done;
+    // Guard against Chrome mobile occasionally dropping speechSynthesis onend events
+    const approxMs = Math.max(4_000, Math.min(28_000, cleanText.length * 85));
+    safetyTimer = window.setTimeout(done, approxMs);
+
+    window.speechSynthesis.speak(utter);
+    return true;
+  } catch {
+    done();
+    return false;
+  }
+}
+
+export function speakTextWithBrowserTtsAsync(rawText: string): Promise<void> {
+  return new Promise((resolve) => {
+    const started = speakTextWithBrowserTts(rawText, {
+      onEnd: () => resolve(),
+    });
+    if (!started) resolve();
+  });
 }
 
 export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
@@ -178,7 +328,7 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const outputGainRef = useRef<GainNode | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const processorRef = useRef<AudioNode | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const silentGainRef = useRef<GainNode | null>(null);
   const nextStartTimeRef = useRef(0);
@@ -286,7 +436,12 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
     stopQueuedOutputAudio();
 
     if (processorRef.current) {
-      processorRef.current.onaudioprocess = null;
+      if ('onaudioprocess' in processorRef.current) {
+        (processorRef.current as ScriptProcessorNode).onaudioprocess = null;
+      }
+      if ('port' in processorRef.current) {
+        (processorRef.current as AudioWorkletNode).port.onmessage = null;
+      }
       try {
         processorRef.current.disconnect();
       } catch {
@@ -462,38 +617,19 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
 
       if (callSessionTokenRef.current !== sessionToken || !isSpeakerOnRef.current) return;
 
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        await new Promise<void>((resolve) => {
-          try {
-            window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(cleanText);
-            const hasBengali = /[\u0980-\u09FF]/.test(cleanText);
-            utter.lang = hasBengali ? 'bn-BD' : 'en-US';
-            const voices = window.speechSynthesis.getVoices();
-            const matchedVoice = voices.find((v) =>
-              hasBengali
-                ? v.lang.toLowerCase().startsWith('bn')
-                : v.lang.toLowerCase().startsWith('en')
-            );
-            if (matchedVoice) utter.voice = matchedVoice;
-            utter.rate = 1.02;
-
-            startFakeLevelMeter();
-            utter.onend = () => {
-              finishSpeaking();
-              resolve();
-            };
-            utter.onerror = () => {
-              finishSpeaking();
-              resolve();
-            };
-            window.speechSynthesis.speak(utter);
-          } catch {
+      await new Promise<void>((resolve) => {
+        const started = speakTextWithBrowserTts(cleanText, {
+          onStart: () => startFakeLevelMeter(),
+          onEnd: () => {
             finishSpeaking();
             resolve();
-          }
+          },
         });
-      }
+        if (!started) {
+          finishSpeaking();
+          resolve();
+        }
+      });
     },
     [stopSynthLevelAnim]
   );
@@ -617,6 +753,20 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
           setError('Microphone permission was blocked. Please allow mic access in your browser.');
           return;
         }
+        if (ev.error === 'language-not-supported' && speechLangRef.current !== 'en-US') {
+          speechLangRef.current = 'en-US';
+          setSpeechLangState('en-US');
+          setEngineNotice('Switched voice recognition to English (browser lacks Bengali STT).');
+          return;
+        }
+        if (ev.error === 'audio-capture') {
+          setError('No microphone detected or mic is in use by another app.');
+          return;
+        }
+        if (ev.error === 'network') {
+          setEngineNotice('Speech recognition network hiccup — retrying microphone...');
+          return;
+        }
         // 'no-speech' and 'aborted' are normal during pauses
       };
 
@@ -663,10 +813,21 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
     async (employeeId: string, noticeText?: string) => {
       teardownAll();
       const token = callSessionTokenRef.current;
+      // Unlock mobile speechSynthesis synchronously inside the tap gesture before any async work
+      unlockBrowserSpeechSynthesis();
+
+      const empCtx = optionsRef.current.getEmployeeContext(employeeId);
+      const firstName = empCtx?.name?.replace(/^Dr\.\s+/i, '').split(' ')[0] ?? 'your AI partner';
 
       setError(null);
       setEngineNotice(noticeText ?? null);
-      setTranscript([]);
+      setTranscript([
+        {
+          id: `greet_${Date.now()}`,
+          role: 'assistant',
+          text: `Hi, I'm ${firstName}. Go ahead — I'm listening!`,
+        },
+      ]);
       setDispatchNotice(null);
       setCallSeconds(0);
       setActiveEmployeeId(employeeId);
@@ -676,69 +837,37 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
       universalActiveRef.current = true;
       isConnectedRef.current = true;
 
-      // Also attach mic RMS meter if browser permits getUserMedia (optional enhancement)
-      if (navigator.mediaDevices?.getUserMedia) {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                channelCount: 1,
-              },
-            });
-            if (callSessionTokenRef.current !== token) {
-              stream.getTracks().forEach((t) => t.stop());
-              return;
-            }
-            mediaStreamRef.current = stream;
-            const inCtx = new AudioCtx();
-            inputCtxRef.current = inCtx;
-            const src = inCtx.createMediaStreamSource(stream);
-            const proc = inCtx.createScriptProcessor(2048, 1, 1);
-            const silent = inCtx.createGain();
-            silent.gain.value = 0;
-            sourceNodeRef.current = src;
-            processorRef.current = proc;
-            silentGainRef.current = silent;
-            proc.onaudioprocess = (ev) => {
-              if (!universalActiveRef.current) return;
-              const micLive =
-                micModeRef.current === 'ptt' ? isPttPressedRef.current : !isMutedRef.current;
-              if (!micLive || universalBusyRef.current) return;
-              const now = performance.now();
-              if (now - lastLevelUpdateRef.current < 80) return;
-              lastLevelUpdateRef.current = now;
-              const raw = ev.inputBuffer.getChannelData(0);
-              let sum = 0;
-              for (let i = 0; i < raw.length; i += 8) sum += raw[i] * raw[i];
-              setInputLevel(Math.min(1, Math.sqrt(sum / Math.max(1, raw.length / 8)) * 5.0));
-            };
-            src.connect(proc);
-            proc.connect(silent);
-            silent.connect(inCtx.destination);
-          } catch {
-            // Mic visualizer is optional; Web Speech API or text voice input still works
-          }
-        }
-      }
-
-      if (callSessionTokenRef.current !== token) return;
-
       const hasSpeechStt = Boolean(getSpeechRecognitionCtor());
+      const startListeningAfterGreeting = () => {
+        if (
+          hasSpeechStt &&
+          callSessionTokenRef.current === token &&
+          universalActiveRef.current &&
+          micModeRef.current === 'handsfree' &&
+          !isMutedRef.current
+        ) {
+          startUniversalRecognition();
+        }
+      };
+
       if (!hasSpeechStt) {
         setEngineNotice(
-          'Browser speech recognition unavailable here — type quick voice prompts below and listen to spoken replies.'
+          'Browser voice recognition is unavailable in this browser — type below and hear spoken replies.'
         );
-      } else if (micModeRef.current === 'handsfree' && !isMutedRef.current) {
-        startUniversalRecognition();
+      }
+
+      // Speak pickup greeting first inside the user gesture, then start STT so speaker output doesn't echo into the mic
+      if (isSpeakerOnRef.current) {
+        void speakUniversalReply(
+          employeeId,
+          `Hi, I'm ${firstName}. Go ahead, I'm listening!`,
+          token
+        ).finally(startListeningAfterGreeting);
+      } else {
+        startListeningAfterGreeting();
       }
     },
-    [startUniversalRecognition, teardownAll]
+    [speakUniversalReply, startUniversalRecognition, teardownAll]
   );
 
   // Send a typed utterance into an active voice call (works in both Gemini Live and Universal mode!)
@@ -860,22 +989,22 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
           await inCtx.resume();
         }
 
+        const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+        const tokenParam = idToken ? `&token=${encodeURIComponent(idToken)}` : '';
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(
-          `${protocol}//${window.location.host}/ws/live?employeeId=${encodeURIComponent(employeeId)}`
+          `${protocol}//${window.location.host}/ws/live?employeeId=${encodeURIComponent(employeeId)}${tokenParam}`
         );
         wsRef.current = ws;
 
         const sourceNode = inCtx.createMediaStreamSource(stream);
-        const processor = inCtx.createScriptProcessor(4096, 1, 1);
         const silentGain = inCtx.createGain();
         silentGain.gain.value = 0;
 
         sourceNodeRef.current = sourceNode;
-        processorRef.current = processor;
         silentGainRef.current = silentGain;
 
-        processor.onaudioprocess = (event) => {
+        const processor = await attachAudioCaptureNode(inCtx, sourceNode, silentGain, (rawInput) => {
           if (!isConnectedRef.current) return;
           const canSendMic =
             micModeRef.current === 'ptt' ? isPttPressedRef.current : !isMutedRef.current;
@@ -883,8 +1012,6 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
 
           const sock = wsRef.current;
           if (!sock || sock.readyState !== WebSocket.OPEN) return;
-
-          const rawInput = event.inputBuffer.getChannelData(0);
 
           const now = performance.now();
           if (now - lastLevelUpdateRef.current > 65) {
@@ -900,11 +1027,8 @@ export function useLiveVoiceCall(options: UseLiveVoiceCallOptions) {
           const pcm16k = resampleFloat32To16k(rawInput, inCtx.sampleRate);
           const base64Audio = float32ToBase64Pcm16(pcm16k);
           sock.send(JSON.stringify({ audio: base64Audio }));
-        };
-
-        sourceNode.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(inCtx.destination);
+        });
+        processorRef.current = processor;
 
         ws.onmessage = (event) => {
           if (callSessionTokenRef.current !== sessionToken) return;

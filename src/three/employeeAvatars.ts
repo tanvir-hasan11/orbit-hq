@@ -24,6 +24,8 @@ export interface AvatarActor {
   leftElbow: THREE.Group;
   rightShoulder: THREE.Group;
   rightElbow: THREE.Group;
+  eyes: [THREE.Mesh, THREE.Mesh];
+  mouth: THREE.Mesh;
   statusRing: THREE.Mesh;
   statusRingMat: THREE.MeshBasicMaterial;
   workHalo: THREE.Mesh;
@@ -98,7 +100,10 @@ function tileKey(tile: GridPoint): string {
   return `${tile.gx.toFixed(2)},${tile.gy.toFixed(2)}`;
 }
 
-export function createEmployeeAvatarSystem(textures: OfficeTexturePack): EmployeeAvatarSystem {
+export function createEmployeeAvatarSystem(
+  textures: OfficeTexturePack,
+  isSoftwareGl = false
+): EmployeeAvatarSystem {
   const group = new THREE.Group();
   const actors = new Map<string, AvatarActor>();
   const hitProxies: THREE.Mesh[] = [];
@@ -116,25 +121,42 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
   const shinGeo = new THREE.CapsuleGeometry(0.058, 0.26, 4, 8);
   const shoeGeo = new THREE.BoxGeometry(0.11, 0.068, 0.2);
 
-  // Tailored blazer/shirt torso, V-neck collar, tie/accent
-  const torsoGeo = new THREE.CylinderGeometry(0.21, 0.175, 0.48, 12);
+  // Tailored blazers: tapered feminine vs structured athletic V-taper masculine
+  const torsoGeo = new THREE.CylinderGeometry(0.222, 0.174, 0.49, 12);
+  const femaleTorsoGeo = new THREE.CylinderGeometry(0.182, 0.142, 0.48, 12);
+  const peplumGeo = new THREE.CylinderGeometry(0.146, 0.188, 0.13, 12);
   const shirtFrontGeo = new THREE.BoxGeometry(0.11, 0.24, 0.06);
   const tieGeo = new THREE.BoxGeometry(0.042, 0.22, 0.03);
+  const pocketSquareGeo = new THREE.BoxGeometry(0.048, 0.032, 0.02);
+  const necklaceGeo = new THREE.TorusGeometry(0.082, 0.008, 6, 16, Math.PI * 1.1);
+  const pendantGemGeo = new THREE.OctahedronGeometry(0.018, 0);
 
-  // Articulated upper arm, forearm & hand
+  // Articulated upper arm, forearm & hand + luxury wristwatch
+  const shoulderCapGeo = new THREE.SphereGeometry(0.068, 8, 8);
   const upperArmGeo = new THREE.CapsuleGeometry(0.056, 0.18, 4, 8);
   const forearmGeo = new THREE.CapsuleGeometry(0.046, 0.19, 4, 8);
   const handGeo = new THREE.SphereGeometry(0.048, 8, 8);
+  const watchGeo = new THREE.CylinderGeometry(0.052, 0.052, 0.028, 12);
 
-  // Sculpted head, neck, facial features, hairstyles & glasses
-  const neckGeo = new THREE.CylinderGeometry(0.062, 0.072, 0.11, 10);
+  // Sculpted head, neck, facial features, hairstyles, beard, jewelry & glasses
+  const neckGeo = new THREE.CylinderGeometry(0.06, 0.07, 0.11, 10);
   const headGeo = new THREE.SphereGeometry(0.185, 16, 14);
-  const noseGeo = new THREE.ConeGeometry(0.022, 0.055, 6);
+  const noseGeo = new THREE.ConeGeometry(0.021, 0.052, 6);
   const earGeo = new THREE.SphereGeometry(0.03, 6, 6);
-  const eyeGeo = new THREE.SphereGeometry(0.019, 6, 6);
-  const browGeo = new THREE.BoxGeometry(0.048, 0.012, 0.016);
+  const earringGeo = new THREE.SphereGeometry(0.014, 8, 8);
+  const scleraGeo = new THREE.SphereGeometry(0.024, 6, 6);
+  const eyeGeo = new THREE.SphereGeometry(0.017, 6, 6);
+  const lashGeo = new THREE.BoxGeometry(0.036, 0.007, 0.012);
+  const mouthGeo = new THREE.BoxGeometry(0.048, 0.012, 0.012);
+  const browGeo = new THREE.BoxGeometry(0.046, 0.011, 0.015);
+  const beardGeo = new THREE.SphereGeometry(0.188, 12, 10, 0, Math.PI * 2, Math.PI * 0.56, Math.PI * 0.42);
   const hairCapGeo = new THREE.SphereGeometry(0.198, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.56);
-  const hairBobGeo = new THREE.CylinderGeometry(0.192, 0.21, 0.18, 14);
+  const hairBobGeo = new THREE.CylinderGeometry(0.192, 0.214, 0.22, 14);
+  const hairLongBackGeo = new THREE.CapsuleGeometry(0.145, 0.34, 6, 12);
+  const hairSideLockGeo = new THREE.CapsuleGeometry(0.045, 0.24, 4, 8);
+  const hairPonytailGeo = new THREE.ConeGeometry(0.072, 0.34, 10);
+  const hairBangsGeo = new THREE.SphereGeometry(0.16, 10, 8, 0, Math.PI, 0, Math.PI * 0.42);
+  const hairQuiffGeo = new THREE.BoxGeometry(0.15, 0.075, 0.15);
   const hairBunGeo = new THREE.SphereGeometry(0.088, 10, 8);
   const glassesRimGeo = new THREE.TorusGeometry(0.036, 0.006, 6, 12);
   const glassesBridgeGeo = new THREE.BoxGeometry(0.03, 0.008, 0.008);
@@ -155,19 +177,36 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     shinGeo,
     shoeGeo,
     torsoGeo,
+    femaleTorsoGeo,
+    peplumGeo,
     shirtFrontGeo,
     tieGeo,
+    pocketSquareGeo,
+    necklaceGeo,
+    pendantGemGeo,
     upperArmGeo,
     forearmGeo,
     handGeo,
+    watchGeo,
+    shoulderCapGeo,
     neckGeo,
     headGeo,
     noseGeo,
     earGeo,
+    earringGeo,
+    scleraGeo,
     eyeGeo,
+    lashGeo,
+    mouthGeo,
     browGeo,
+    beardGeo,
     hairCapGeo,
     hairBobGeo,
+    hairLongBackGeo,
+    hairSideLockGeo,
+    hairPonytailGeo,
+    hairBangsGeo,
+    hairQuiffGeo,
     hairBunGeo,
     glassesRimGeo,
     glassesBridgeGeo,
@@ -201,6 +240,23 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     return mat;
   };
 
+  const getCachedClothMat = (key: string, color: number, roughness: number): THREE.Material => {
+    const existing = materialCache.get(key);
+    if (existing) return existing;
+    const mat = isSoftwareGl
+      ? new THREE.MeshStandardMaterial({ color, roughness, metalness: 0.04 })
+      : new THREE.MeshPhysicalMaterial({
+          color,
+          roughness,
+          metalness: 0.03,
+          sheen: 0.28,
+          sheenRoughness: 0.72,
+          sheenColor: new THREE.Color(color).lerp(new THREE.Color(0xffffff), 0.3),
+        });
+    materialCache.set(key, mat);
+    return mat;
+  };
+
   const shadowMat = new THREE.MeshBasicMaterial({
     map: textures.contactShadowMap,
     transparent: true,
@@ -216,8 +272,16 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
   ];
   const beltMat = getCachedStdMat('belt', 0x161210, 0.42, 0.25);
   const shoeMat = getCachedStdMat('shoe', 0x1a1615, 0.48, 0.14);
-  const whiteShirtMat = getCachedStdMat('whiteShirt', 0xeef2f8, 0.72, 0.03);
+  const whiteShirtMat = getCachedStdMat('whiteShirt', 0xf6f8fc, 0.65, 0.03);
+  const scleraMat = getCachedStdMat('sclera', 0xf6f8fc, 0.35, 0.02);
   const eyeMat = getCachedStdMat('eye', 0x111622, 0.18, 0.12);
+  const mouthMat = getCachedStdMat('mouth', 0x9b5750, 0.62, 0.04);
+  const femaleLipPalette = [
+    getCachedStdMat('lip_0', 0xc75469, 0.35, 0.08),
+    getCachedStdMat('lip_1', 0xb33d54, 0.32, 0.1),
+    getCachedStdMat('lip_2', 0xd46d7a, 0.38, 0.08),
+  ];
+  const pearlMat = getCachedStdMat('pearl', 0xfdf8ef, 0.18, 0.25);
   const glassesMat = getCachedStdMat('glasses', 0x1a202c, 0.28, 0.72);
   const goldAccentMat = getCachedStdMat('gold', 0xe5c074, 0.22, 0.86, 0xc9a461, 0.26);
   const managerAccentMat = getCachedStdMat('mgr', 0x7ca2f0, 0.24, 0.78, 0x5a84d6, 0.22);
@@ -253,18 +317,22 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     statusRing.position.y = 0.022;
     root.add(statusRing);
 
+    const isFem =
+      emp.appearance.style === 'feminine' ||
+      (emp.appearance.style !== 'masculine' &&
+        /Aria|Nadia|Sophia|Priya|Aiko|Zara|Clara|Mei-Ling|Chloe|Anika|Hannah|Tessa|Yuna|Amara|Freya|Elena|Yuki|Sofia|Leila|Isabelle|Maya|Camille|Minji|Amina|Katerina|Grace|Linnea|Meera|Sienna|Beatriz|Fatima|Hana|Valentina|Nora|Sora|Avery|Rachel|Phoebe|Soo-Jin|Diana|Ananya|Lina|Gabriela|Suki|Divya|Maren|Julia|Valeria|Layla|Claire|Miriam|Kavita|Helena|Yasmine|Keiko|Rebecca|Olivia|Aisha|Natalie|Tunde|Klara|Fiona|Zoe|Lucia|Ingrid/i.test(
+          emp.name
+        ));
+
     // Body pivot (orientation & tier proportion)
     const bodyPivot = new THREE.Group();
-    const scaleBoost = emp.tier === 'ceo' ? 1.06 : emp.tier === 'manager' ? 1.02 : 0.97 + (index % 3) * 0.018;
+    const baseHeight = isFem ? 0.96 : 1.01;
+    const scaleBoost =
+      emp.tier === 'ceo' ? 1.04 : emp.tier === 'manager' ? 1.01 : baseHeight + (index % 3) * 0.015;
     bodyPivot.scale.setScalar(scaleBoost);
     root.add(bodyPivot);
 
-    const jacketMat = getCachedStdMat(
-      `shirt_${emp.appearance.shirtColor}`,
-      emp.appearance.shirtColor,
-      0.74,
-      0.06
-    );
+    const jacketMat = getCachedClothMat(`shirt_${emp.appearance.shirtColor}`, emp.appearance.shirtColor, 0.74);
     const skinMat = getCachedStdMat(
       `skin_${emp.appearance.skinColor}`,
       emp.appearance.skinColor,
@@ -284,14 +352,14 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     pelvisGroup.position.set(0, 0.48, 0);
     bodyPivot.add(pelvisGroup);
 
-    const pelvisMesh = new THREE.Mesh(pelvisGeo, pantsMat);
-    pelvisMesh.scale.set(1.06, 1, 0.78);
+    const pelvisMesh = new THREE.Mesh(pelvisGeo, isFem ? jacketMat : pantsMat);
+    pelvisMesh.scale.set(isFem ? 1.02 : 1.06, 1, 0.78);
     pelvisMesh.castShadow = true;
     pelvisGroup.add(pelvisMesh);
 
-    const beltMesh = new THREE.Mesh(beltGeo, beltMat);
+    const beltMesh = new THREE.Mesh(beltGeo, isFem ? goldAccentMat : beltMat);
     beltMesh.position.y = 0.065;
-    beltMesh.scale.set(1.07, 1, 0.8);
+    beltMesh.scale.set(isFem ? 1.03 : 1.07, 0.85, 0.8);
     pelvisGroup.add(beltMesh);
 
     // 4. Articulated Left & Right Legs (Thigh -> Knee -> Shin -> Shoe)
@@ -325,40 +393,65 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     const leftLegRig = buildLeg(-1);
     const rightLegRig = buildLeg(1);
 
-    // 5. Spine & Tailored Blazer / Shirt Torso
+    // 5. Spine & Tailored Bespoke Blazer / Silhouette
     const spinePivot = new THREE.Group();
     spinePivot.position.set(0, 0.08, 0);
     pelvisGroup.add(spinePivot);
 
-    const torsoMesh = new THREE.Mesh(torsoGeo, jacketMat);
+    const torsoMesh = new THREE.Mesh(isFem ? femaleTorsoGeo : torsoGeo, jacketMat);
     torsoMesh.position.y = 0.25;
-    torsoMesh.scale.set(1.08, 1.0, 0.74);
+    torsoMesh.scale.set(isFem ? 1.02 : 1.08, 1.0, 0.74);
     torsoMesh.castShadow = true;
     torsoMesh.receiveShadow = true;
     spinePivot.add(torsoMesh);
 
-    // Crisp dress shirt V-insert at front of blazer (+Z)
-    const shirtFront = new THREE.Mesh(shirtFrontGeo, whiteShirtMat);
-    shirtFront.position.set(0, 0.34, 0.135);
-    spinePivot.add(shirtFront);
+    if (isFem) {
+      // Sculpted blazer peplum & delicate gold pendant necklace
+      const peplum = new THREE.Mesh(peplumGeo, jacketMat);
+      peplum.position.y = 0.04;
+      peplum.scale.set(1.02, 1, 0.76);
+      spinePivot.add(peplum);
 
-    // Subtle necktie/lapel accent on executives & half of staff
-    if (emp.tier === 'ceo' || emp.tier === 'manager' || index % 2 === 0) {
+      const necklace = new THREE.Mesh(necklaceGeo, goldAccentMat);
+      necklace.position.set(0, 0.455, 0.055);
+      necklace.rotation.x = Math.PI * 0.42;
+      spinePivot.add(necklace);
+
+      const gem = new THREE.Mesh(pendantGemGeo, emp.tier === 'ceo' ? goldAccentMat : pearlMat);
+      gem.position.set(0, 0.415, 0.14);
+      spinePivot.add(gem);
+    } else {
+      // Crisp dress shirt V-insert, silk tie & pocket square
+      const shirtFront = new THREE.Mesh(shirtFrontGeo, whiteShirtMat);
+      shirtFront.position.set(0, 0.34, 0.135);
+      spinePivot.add(shirtFront);
+
       const tie = new THREE.Mesh(
         tieGeo,
         emp.tier === 'ceo' ? goldAccentMat : emp.tier === 'manager' ? managerAccentMat : beltMat
       );
       tie.position.set(0, 0.32, 0.16);
       spinePivot.add(tie);
+
+      const pocketSq = new THREE.Mesh(pocketSquareGeo, emp.tier === 'manager' ? goldAccentMat : whiteShirtMat);
+      pocketSq.position.set(0.11, 0.37, 0.132);
+      pocketSq.rotation.z = -0.15;
+      spinePivot.add(pocketSq);
     }
 
     // 6. Articulated Left & Right Arms (Shoulder -> Upper Arm -> Elbow -> Forearm -> Hand)
     const buildArm = (side: -1 | 1) => {
       const shoulderPivot = new THREE.Group();
-      shoulderPivot.position.set(side * 0.255, 0.44, 0);
+      shoulderPivot.position.set(side * (isFem ? 0.215 : 0.258), 0.44, 0);
 
+      const shoulderCap = new THREE.Mesh(shoulderCapGeo, jacketMat);
+      shoulderCap.scale.setScalar(isFem ? 0.85 : 1.06);
+      shoulderPivot.add(shoulderCap);
+
+      const armScale = isFem ? 0.84 : 1.0;
       const upperArmMesh = new THREE.Mesh(upperArmGeo, jacketMat);
       upperArmMesh.position.y = -0.13;
+      upperArmMesh.scale.set(armScale, 1, armScale);
       upperArmMesh.castShadow = true;
       shoulderPivot.add(upperArmMesh);
 
@@ -367,12 +460,21 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
 
       const forearmMesh = new THREE.Mesh(forearmGeo, jacketMat);
       forearmMesh.position.y = -0.125;
+      forearmMesh.scale.set(armScale, 1, armScale);
       forearmMesh.castShadow = true;
       elbowPivot.add(forearmMesh);
 
+      if (side === -1) {
+        // Luxury gold/steel wristwatch or bracelet on left wrist
+        const wrist = new THREE.Mesh(watchGeo, isFem ? goldAccentMat : glassesMat);
+        wrist.position.set(0, -0.2, 0);
+        wrist.scale.set(isFem ? 0.85 : 1.0, 0.75, isFem ? 0.85 : 1.0);
+        elbowPivot.add(wrist);
+      }
+
       const handMesh = new THREE.Mesh(handGeo, skinMat);
       handMesh.position.set(0, -0.25, 0.01);
-      handMesh.scale.set(0.85, 1.05, 0.65);
+      handMesh.scale.set(0.85 * armScale, 1.05, 0.65 * armScale);
       elbowPivot.add(handMesh);
 
       shoulderPivot.add(elbowPivot);
@@ -403,23 +505,50 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     nose.rotation.x = Math.PI / 2;
     headGroup.add(nose);
 
+    const actorEyes: THREE.Mesh[] = [];
     for (const sx of [-1, 1]) {
       const ear = new THREE.Mesh(earGeo, skinMat);
       ear.position.set(sx * 0.172, 0.0, -0.01);
       ear.scale.set(0.55, 1.15, 0.8);
       headGroup.add(ear);
 
+      const sclera = new THREE.Mesh(scleraGeo, scleraMat);
+      sclera.position.set(sx * 0.064, 0.025, 0.158);
+      sclera.scale.set(1.1, 0.9, 0.65);
+      headGroup.add(sclera);
+
       const eye = new THREE.Mesh(eyeGeo, eyeMat);
-      eye.position.set(sx * 0.064, 0.025, 0.165);
+      eye.position.set(sx * 0.064, 0.025, 0.168);
       headGroup.add(eye);
+      actorEyes.push(eye);
 
       const brow = new THREE.Mesh(browGeo, hairMat);
       brow.position.set(sx * 0.064, 0.062, 0.166);
+      brow.scale.set(1, isFem ? 0.85 : 1.15, 1);
+      brow.rotation.z = isFem ? sx * -0.06 : 0;
       headGroup.add(brow);
+
+      if (isFem) {
+        // Subtle eyelash wing + pearl/gold earring stud
+        const lash = new THREE.Mesh(lashGeo, eyeMat);
+        lash.position.set(sx * 0.072, 0.036, 0.168);
+        lash.rotation.z = sx * 0.12;
+        headGroup.add(lash);
+
+        const earring = new THREE.Mesh(earringGeo, index % 2 === 0 ? pearlMat : goldAccentMat);
+        earring.position.set(sx * 0.175, -0.035, -0.006);
+        headGroup.add(earring);
+      }
     }
 
-    // Varied Hairstyles across the 104 workers
-    const hairStyle = index % 4;
+    const mouth = new THREE.Mesh(
+      mouthGeo,
+      isFem ? femaleLipPalette[index % femaleLipPalette.length] : mouthMat
+    );
+    mouth.position.set(0, -0.068, 0.165);
+    headGroup.add(mouth);
+
+    // Distinct Bespoke Hairstyles & Male Grooming
     const hairCap = new THREE.Mesh(hairCapGeo, hairMat);
     hairCap.position.set(0, 0.032, -0.008);
     hairCap.rotation.x = -0.16;
@@ -427,17 +556,76 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
     hairCap.castShadow = true;
     headGroup.add(hairCap);
 
-    if (hairStyle === 0) {
-      // Shoulder/chin-length professional bob
-      const bob = new THREE.Mesh(hairBobGeo, hairMat);
-      bob.position.set(0, -0.03, -0.035);
-      bob.scale.set(0.96, 1, 0.92);
-      headGroup.add(bob);
-    } else if (hairStyle === 2) {
-      // Executive top/back bun
-      const bun = new THREE.Mesh(hairBunGeo, hairMat);
-      bun.position.set(0, 0.06, -0.18);
-      headGroup.add(bun);
+    if (isFem) {
+      const femStyle = index % 5;
+      if (femStyle === 0 || femStyle === 4) {
+        // Long cascading layered waves + face-framing locks
+        const backHair = new THREE.Mesh(hairLongBackGeo, hairMat);
+        backHair.position.set(0, -0.16, -0.13);
+        backHair.rotation.x = 0.14;
+        backHair.scale.set(femStyle === 4 ? 1.12 : 1.0, 1.0, 0.72);
+        backHair.castShadow = true;
+        headGroup.add(backHair);
+
+        for (const sx of [-1, 1]) {
+          const sideLock = new THREE.Mesh(hairSideLockGeo, hairMat);
+          sideLock.position.set(sx * 0.15, -0.09, 0.04);
+          sideLock.rotation.z = sx * -0.08;
+          headGroup.add(sideLock);
+        }
+      } else if (femStyle === 1) {
+        // Sleek high executive ponytail
+        const pony = new THREE.Mesh(hairPonytailGeo, hairMat);
+        pony.position.set(0, 0.02, -0.22);
+        pony.rotation.x = 2.65;
+        pony.castShadow = true;
+        headGroup.add(pony);
+      } else if (femStyle === 2) {
+        // Chic Parisian bob + side bangs
+        const bob = new THREE.Mesh(hairBobGeo, hairMat);
+        bob.position.set(0, -0.04, -0.035);
+        bob.scale.set(0.97, 1, 0.92);
+        headGroup.add(bob);
+
+        const bangs = new THREE.Mesh(hairBangsGeo, hairMat);
+        bangs.position.set(0.03, 0.09, 0.07);
+        bangs.rotation.set(0.35, 0.25, -0.15);
+        headGroup.add(bangs);
+      } else {
+        // Royal updo bun with gold hairpin
+        const bun = new THREE.Mesh(hairBunGeo, hairMat);
+        bun.position.set(0, 0.08, -0.18);
+        headGroup.add(bun);
+
+        const pin = new THREE.Mesh(glassesBridgeGeo, goldAccentMat);
+        pin.position.set(0, 0.09, -0.22);
+        pin.scale.set(2.4, 1.2, 1.2);
+        pin.rotation.z = 0.45;
+        headGroup.add(pin);
+      }
+    } else {
+      const maleStyle = index % 3;
+      if (maleStyle === 0) {
+        // Textured executive pompadour volume
+        const pomp = new THREE.Mesh(hairQuiffGeo, hairMat);
+        pomp.position.set(0, 0.16, 0.04);
+        pomp.rotation.x = -0.22;
+        headGroup.add(pomp);
+      } else if (maleStyle === 1) {
+        // Sculpted modern front quiff
+        const quiff = new THREE.Mesh(hairQuiffGeo, hairMat);
+        quiff.position.set(0.02, 0.145, 0.07);
+        quiff.scale.set(0.85, 0.85, 0.72);
+        quiff.rotation.set(-0.35, 0, -0.12);
+        headGroup.add(quiff);
+      }
+      // Neat designer trimmed beard on ~45% of male staff
+      if (index % 2 === 0) {
+        const beard = new THREE.Mesh(beardGeo, hairMat);
+        beard.position.set(0, -0.01, 0.008);
+        beard.scale.set(0.92, 1.02, 0.96);
+        headGroup.add(beard);
+      }
     }
 
     // Sleek glasses on ~25% of workers
@@ -498,6 +686,8 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
       leftElbow: leftArmRig.elbowPivot,
       rightShoulder: rightArmRig.shoulderPivot,
       rightElbow: rightArmRig.elbowPivot,
+      eyes: [actorEyes[0], actorEyes[1]],
+      mouth,
       statusRing,
       statusRingMat,
       workHalo,
@@ -861,6 +1051,18 @@ export function createEmployeeAvatarSystem(textures: OfficeTexturePack): Employe
 
       actor.root.position.set(actor.worldPos.x, 0.055, actor.worldPos.z);
       actor.bodyPivot.rotation.y = actor.yaw;
+
+      // Natural eye blinking & subtle lip animation while speaking
+      const blinkCycle = (elapsed + actor.phase * 1.37) % 3.9;
+      const eyeScaleY = blinkCycle > 3.76 ? 0.14 : 1;
+      actor.eyes[0].scale.y = eyeScaleY;
+      actor.eyes[1].scale.y = eyeScaleY;
+
+      const isCurrentlyTalking =
+        (actor.id === voiceCallEmployeeId && voiceAgentSpeaking) || speakingIds.has(actor.id);
+      actor.mouth.scale.y = isCurrentlyTalking
+        ? 1 + Math.abs(Math.sin(elapsed * 14 + actor.phase)) * 1.45
+        : 1;
 
       // Dynamic floor ring & real-work halo
       const isOnVoiceCall = actor.id === voiceCallEmployeeId;

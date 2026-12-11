@@ -1,7 +1,10 @@
 /**
- * Security Rules Verification Spec for ORBIT HQ (Dirty Dozen Adversarial Suite)
+ * Security Rules Verification Spec & Automated Invariant Check for ORBIT HQ (Dirty Dozen Adversarial Suite)
  * Validates schema boundaries and invariants defined in security_spec.md against firestore.rules.
  */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export interface AdversarialTestCase {
   id: number;
@@ -26,3 +29,17 @@ export const DIRTY_DOZEN_TESTS: AdversarialTestCase[] = [
   { id: 11, name: 'Value Poisoning on Update', collection: 'directives', operation: 'update', expected: 'PERMISSION_DENIED', rationale: 'isValidDirective(incoming()) wraps every update and rejects invalid enum/bounds.' },
   { id: 12, name: 'Usage Ledger Tampering', collection: 'usageRecords', operation: 'update', expected: 'PERMISSION_DENIED', rationale: 'usageRecords enforces allow update: if false; allow delete: if false;.' },
 ];
+
+export function verifyFirestoreRulesInvariants(rulesPath = path.resolve(process.cwd(), 'firestore.rules')): void {
+  const rulesText = fs.readFileSync(rulesPath, 'utf8');
+
+  assert.match(rulesText, /request\.auth\s*!=\s*null/, 'Missing authenticated check');
+  assert.match(rulesText, /email_verified\s*==\s*true/, 'Missing verified-email check');
+  assert.match(rulesText, /function\s+isValidId\(/, 'Missing isValidId validator');
+  assert.match(rulesText, /keys\(\)\.hasOnly\(/, 'Missing strict schema hasOnly() check');
+  assert.match(rulesText, /data\.prompt\.size\(\)\s*<=\s*4000/, 'Missing prompt length ceiling');
+  assert.match(rulesText, /createdAt\s*==\s*request\.time/, 'Missing request.time enforcement');
+  assert.match(rulesText, /match\s+\/usageRecords\/\{recordId\}/, 'Missing usageRecords match block');
+  assert.match(rulesText, /allow update:\s*if\s*false;\s*allow delete:\s*if\s*false;/, 'usageRecords must forbid update and delete');
+  assert.match(rulesText, /existing\(\)\.status\s*==\s*'pending'/, 'Approvals must lock non-pending state');
+}

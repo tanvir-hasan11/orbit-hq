@@ -3,6 +3,8 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import { GoogleGenAI, Modality, ThinkingLevel, Type } from '@google/genai';
 import type {
+  AnySecretSlotId,
+  BuiltInSecretSlotId,
   CustomApiFormat,
   CustomProviderRecord,
   CustomSecretSlotId,
@@ -21,6 +23,7 @@ export interface StructuredCallOptions<T> {
   responseSchema?: Record<string, unknown>;
   expectJson?: boolean;
   parse?: (raw: string) => T;
+  signal?: AbortSignal;
 }
 
 export interface ModelInvocationResult<T = string> {
@@ -34,6 +37,13 @@ export interface ModelInvocationResult<T = string> {
   estimatedCostUsd: number;
   latencyMs: number;
 }
+
+export const BUILTIN_SECRET_SLOTS: Array<{ envVar: BuiltInSecretSlotId; label: string }> = [
+  { envVar: 'GEMINI_API_KEY', label: 'GEMINI_API_KEY (Google Gemini & Live Voice)' },
+  { envVar: 'OPENAI_API_KEY', label: 'OPENAI_API_KEY (OpenAI GPT Models)' },
+  { envVar: 'ANTHROPIC_API_KEY', label: 'ANTHROPIC_API_KEY (Anthropic Claude)' },
+  { envVar: 'OLLAMA_BASE_URL', label: 'OLLAMA_BASE_URL (Ollama Server URL)' },
+];
 
 export const SECRET_SLOTS: Array<{ envVar: CustomSecretSlotId; label: string }> = [
   { envVar: 'CUSTOM_API_KEY', label: 'CUSTOM_API_KEY (Primary Custom Secret)' },
@@ -52,6 +62,10 @@ export const SECRET_SLOTS: Array<{ envVar: CustomSecretSlotId; label: string }> 
 ];
 
 const ALLOWED_SECRET_SLOT_SET = new Set<CustomSecretSlotId>(SECRET_SLOTS.map((s) => s.envVar));
+const ALL_WRITABLE_SECRET_SLOTS = new Set<AnySecretSlotId>([
+  ...BUILTIN_SECRET_SLOTS.map((s) => s.envVar),
+  ...SECRET_SLOTS.filter((s) => s.envVar !== 'NONE').map((s) => s.envVar),
+]);
 const ALLOWED_AUTH_HEADERS = new Set<CustomProviderRecord['authHeaderName']>([
   'Authorization',
   'x-api-key',
@@ -137,6 +151,8 @@ export const PROVIDER_CATALOG: Array<Omit<ProviderCapability, 'configured'>> = [
 const customProviders = new Map<`custom_${string}`, CustomProviderRecord>();
 // User-added custom model IDs for built-in providers (openai, anthropic, local, gemini)
 const extraBuiltInModels = new Map<string, string[]>();
+// Write-only in-app API secrets persisted safely in SQLite/Durable Object (never returned raw to clients)
+const runtimeSecrets = new Map<string, string>();
 
 // Optional global failover policy configured from orchestrator governance
 let globalFallbackConfig: {
@@ -161,22 +177,104 @@ export function setGlobalFallbackConfig(cfg: {
   };
 }
 
+function getSecretSourceAndValue(slot: string): {
+  value: string | undefined;
+  source: 'env' | 'vault' | 'none';
+} {
+  const envVal = process.env[slot]?.trim();
+  if (envVal) return { value: envVal, source: 'env' };
+  if (slot === 'GEMINI_API_KEY') {
+    const apiKeyEnv = process.env.API_KEY?.trim();
+    if (apiKeyEnv) return { value: apiKeyEnv, source: 'env' };
+  }
+  const vaultVal = runtimeSecrets.get(slot)?.trim();
+  if (vaultVal) return { value: vaultVal, source: 'vault' };
+  return { value: undefined, source: 'none' };
+}
+
+function getSecretValue(slot: string): string | undefined {
+  return getSecretSourceAndValue(slot).value;
+}
+
 function getGeminiApiKey(): string | undefined {
-  return process.env.GEMINI_API_KEY?.trim() || process.env.API_KEY?.trim() || undefined;
+  return getSecretValue('GEMINI_API_KEY');
 }
 
 export function resolveSecretSlot(slot: CustomSecretSlotId): string | undefined {
   if (slot === 'NONE') return undefined;
   if (!ALLOWED_SECRET_SLOT_SET.has(slot)) return undefined;
-  return process.env[slot]?.trim() || undefined;
+  return getSecretValue(slot);
+}
+
+export function isValidWritableSecretSlot(slot: string): slot is AnySecretSlotId {
+  return ALL_WRITABLE_SECRET_SLOTS.has(slot as AnySecretSlotId);
+}
+
+export function setRuntimeSecret(slot: string, rawValue: string): SecretSlotStatus {
+  if (!isValidWritableSecretSlot(slot)) {
+    throw new Error(`Unsupported API key slot: ${slot}`);
+  }
+  const trimmed = rawValue.trim();
+  if (trimmed.length < 4 || trimmed.length > 512) {
+    throw new Error('API key / URL must be between 4 and 512 characters.');
+  }
+  if (/[\r\n]/.test(trimmed)) {
+    throw new Error('API key cannot contain newline characters.');
+  }
+  if (slot === 'OLLAMA_BASE_URL') {
+    validateSafeOllamaBaseUrl(trimmed);
+  }
+  runtimeSecrets.set(slot, trimmed);
+  seedEnvCustomProviders();
+  return getSecretSlotStatuses().find((s) => s.envVar === slot)!;
+}
+
+export function deleteRuntimeSecret(slot: string): boolean {
+  if (!isValidWritableSecretSlot(slot)) {
+    throw new Error(`Unsupported API key slot: ${slot}`);
+  }
+  const existed = runtimeSecrets.delete(slot);
+  // Remove auto-seeded providers whose secret was cleared and not backed by env
+  for (const [id, cp] of customProviders.entries()) {
+    if (cp.fromEnv && cp.authEnvVar === slot && !resolveSecretSlot(cp.authEnvVar)) {
+      customProviders.delete(id);
+    }
+  }
+  return existed;
+}
+
+function maskSecretPreview(slot: string, value: string): string {
+  if (slot === 'OLLAMA_BASE_URL') {
+    try {
+      return new URL(value).origin;
+    } catch {
+      return value.slice(0, 32);
+    }
+  }
+  if (value.length <= 8) return '••••';
+  return `••••${value.slice(-4)}`;
 }
 
 export function getSecretSlotStatuses(): SecretSlotStatus[] {
-  return SECRET_SLOTS.map((slot) => ({
-    envVar: slot.envVar,
-    label: slot.label,
-    configured: slot.envVar === 'NONE' ? true : Boolean(resolveSecretSlot(slot.envVar)),
-  }));
+  const combined = [...BUILTIN_SECRET_SLOTS, ...SECRET_SLOTS];
+  return combined.map((slot) => {
+    if (slot.envVar === 'NONE') {
+      return {
+        envVar: slot.envVar,
+        label: slot.label,
+        configured: true,
+        source: 'none' as const,
+      };
+    }
+    const { value, source } = getSecretSourceAndValue(slot.envVar);
+    return {
+      envVar: slot.envVar,
+      label: slot.label,
+      configured: Boolean(value),
+      source,
+      maskedPreview: value ? maskSecretPreview(slot.envVar, value) : undefined,
+    };
+  });
 }
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
@@ -260,7 +358,18 @@ async function assertSafeResolvedDestination(url: URL): Promise<void> {
     return;
   }
 
-  const records = await dns.lookup(host, { all: true });
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch (err: unknown) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    // Edge runtimes (e.g., Cloudflare Workers) lack raw dns.lookup and enforce SSRF isolation in fetch().
+    if (code === 'ERR_NOT_IMPLEMENTED' || msg.includes('not implemented')) {
+      return;
+    }
+    throw err;
+  }
   if (!records || records.length === 0) {
     throw new Error(`Could not resolve custom API hostname: ${host}`);
   }
@@ -269,6 +378,23 @@ async function assertSafeResolvedDestination(url: URL): Promise<void> {
       throw new Error('Custom API hostname resolved to a disallowed private or internal IP address.');
     }
   }
+}
+
+/**
+ * Executes an outbound HTTP request while rejecting 3xx redirects safely across both Node and Cloudflare Workers.
+ */
+export async function fetchWithoutRedirects(url: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(url, { ...init, redirect: 'manual' });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`HTTP redirects are blocked for security (status ${res.status}).`);
+  }
+  return res;
+}
+
+export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+  const parsed = validateSafeCustomBaseUrl(rawUrl);
+  await assertSafeResolvedDestination(parsed);
+  return parsed;
 }
 
 function seedEnvCustomProviders(): void {
@@ -288,7 +414,7 @@ function seedEnvCustomProviders(): void {
         name: (process.env.CUSTOM_API_NAME?.trim() || 'Custom API (.env)').slice(0, 60),
         baseUrl: safe.toString().replace(/\/+$/, ''),
         apiFormat,
-        authEnvVar: process.env.CUSTOM_API_KEY?.trim() ? 'CUSTOM_API_KEY' : 'NONE',
+        authEnvVar: getSecretValue('CUSTOM_API_KEY') ? 'CUSTOM_API_KEY' : 'NONE',
         authHeaderName: apiFormat === 'anthropic_compatible' ? 'x-api-key' : 'Authorization',
         authScheme: apiFormat === 'anthropic_compatible' ? 'raw' : 'Bearer',
         models: rawModels.length > 0 ? rawModels : ['default-model'],
@@ -501,6 +627,53 @@ export function registerCustomProvider(input: {
   return record;
 }
 
+export function exportCustomProviderState(): {
+  customProviders: CustomProviderRecord[];
+  extraBuiltInModels: Record<string, string[]>;
+  runtimeSecrets: Record<string, string>;
+} {
+  return {
+    customProviders: Array.from(customProviders.values()).filter((p) => !p.fromEnv),
+    extraBuiltInModels: Object.fromEntries(extraBuiltInModels.entries()),
+    runtimeSecrets: Object.fromEntries(runtimeSecrets.entries()),
+  };
+}
+
+export function hydrateCustomProviderState(state: {
+  customProviders?: CustomProviderRecord[];
+  extraBuiltInModels?: Record<string, string[]>;
+  runtimeSecrets?: Record<string, string>;
+}): void {
+  if (state.runtimeSecrets && typeof state.runtimeSecrets === 'object') {
+    for (const [slot, val] of Object.entries(state.runtimeSecrets)) {
+      if (isValidWritableSecretSlot(slot) && typeof val === 'string' && val.trim().length >= 4) {
+        runtimeSecrets.set(slot, val.trim());
+      }
+    }
+    seedEnvCustomProviders();
+  }
+  if (Array.isArray(state.customProviders)) {
+    for (const cp of state.customProviders) {
+      if (cp?.id?.startsWith('custom_') && cp.baseUrl && Array.isArray(cp.models) && cp.models.length > 0) {
+        try {
+          validateSafeCustomBaseUrl(cp.baseUrl);
+          customProviders.set(cp.id, { ...cp, fromEnv: false });
+        } catch {
+          // Skip invalid persisted custom provider URL
+        }
+      }
+    }
+  }
+  if (state.extraBuiltInModels && typeof state.extraBuiltInModels === 'object') {
+    for (const [provId, list] of Object.entries(state.extraBuiltInModels)) {
+      if (Array.isArray(list)) {
+        const clean = list.filter((m) => typeof m === 'string' && SAFE_MODEL_ID_RE.test(m));
+        if (clean.length > 0) extraBuiltInModels.set(provId, clean.slice(0, 40));
+      }
+    }
+  }
+}
+
 export function removeCustomProvider(id: string): boolean {
   if (!id.startsWith('custom_')) return false;
   return customProviders.delete(id as `custom_${string}`);
@@ -606,15 +779,17 @@ export async function fetchRemoteModelsForProvider(
       throw new Error('Model auto-discovery is supported for OpenAI-compatible endpoints. Add model IDs manually for generic JSON APIs.');
     }
     const safeBase = validateSafeCustomBaseUrl(cp.baseUrl);
-    const baseStr = safeBase.toString().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+    const baseStr = safeBase
+      .toString()
+      .replace(/\/+$/, '')
+      .replace(/\/(chat\/completions|messages)$/, '');
     const modelsUrl = new URL(`${baseStr}/models`);
     await assertSafeResolvedDestination(modelsUrl);
 
     const headers = buildCustomAuthHeaders(cp);
-    const res = await fetch(modelsUrl.toString(), {
+    const res = await fetchWithoutRedirects(modelsUrl.toString(), {
       method: 'GET',
       headers,
-      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) {
@@ -633,12 +808,11 @@ export async function fetchRemoteModelsForProvider(
   }
 
   if (providerId === 'openai') {
-    const key = process.env.OPENAI_API_KEY?.trim();
-    if (!key) throw new Error('OPENAI_API_KEY is not configured on the server.');
-    const res = await fetch('https://api.openai.com/v1/models', {
+    const key = getSecretValue('OPENAI_API_KEY');
+    if (!key) throw new Error('OPENAI_API_KEY is not configured. Add it in Workflows → AI Engine → API Keys.');
+    const res = await fetchWithoutRedirects('https://api.openai.com/v1/models', {
       method: 'GET',
       headers: { Authorization: `Bearer ${key}` },
-      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`OpenAI models request failed (${res.status}).`);
@@ -655,12 +829,11 @@ export async function fetchRemoteModelsForProvider(
   }
 
   if (providerId === 'local') {
-    const baseRaw = process.env.OLLAMA_BASE_URL?.trim();
-    if (!baseRaw) throw new Error('OLLAMA_BASE_URL is not configured on the server.');
+    const baseRaw = getSecretValue('OLLAMA_BASE_URL');
+    if (!baseRaw) throw new Error('OLLAMA_BASE_URL is not configured. Add it in Workflows → AI Engine → API Keys.');
     const baseUrl = validateSafeOllamaBaseUrl(baseRaw);
-    const res = await fetch(new URL('/api/tags', baseUrl).toString(), {
+    const res = await fetchWithoutRedirects(new URL('/api/tags', baseUrl).toString(), {
       method: 'GET',
-      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`Ollama tags request failed (${res.status}).`);
@@ -681,9 +854,9 @@ export function getProviderCapabilities(): ProviderCapability[] {
   const builtIn: ProviderCapability[] = PROVIDER_CATALOG.map((p) => {
     let configured = false;
     if (p.id === 'gemini') configured = Boolean(getGeminiApiKey());
-    if (p.id === 'openai') configured = Boolean(process.env.OPENAI_API_KEY?.trim());
-    if (p.id === 'anthropic') configured = Boolean(process.env.ANTHROPIC_API_KEY?.trim());
-    if (p.id === 'local') configured = Boolean(process.env.OLLAMA_BASE_URL?.trim());
+    if (p.id === 'openai') configured = Boolean(getSecretValue('OPENAI_API_KEY'));
+    if (p.id === 'anthropic') configured = Boolean(getSecretValue('ANTHROPIC_API_KEY'));
+    if (p.id === 'local') configured = Boolean(getSecretValue('OLLAMA_BASE_URL'));
     const extras = (extraBuiltInModels.get(p.id) ?? []).map((id) => ({
       id,
       label: `${id} (Custom)`,
@@ -723,9 +896,9 @@ export function getProviderCapabilities(): ProviderCapability[] {
 
 export function isProviderConfigured(provider: ModelProviderId): boolean {
   if (provider === 'gemini') return Boolean(getGeminiApiKey());
-  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
-  if (provider === 'anthropic') return Boolean(process.env.ANTHROPIC_API_KEY?.trim());
-  if (provider === 'local') return Boolean(process.env.OLLAMA_BASE_URL?.trim());
+  if (provider === 'openai') return Boolean(getSecretValue('OPENAI_API_KEY'));
+  if (provider === 'anthropic') return Boolean(getSecretValue('ANTHROPIC_API_KEY'));
+  if (provider === 'local') return Boolean(getSecretValue('OLLAMA_BASE_URL'));
   const custom = getCustomProvider(provider);
   if (!custom) return false;
   return custom.authEnvVar === 'NONE' ? true : Boolean(resolveSecretSlot(custom.authEnvVar));
@@ -734,22 +907,22 @@ export function isProviderConfigured(provider: ModelProviderId): boolean {
 export function assertProviderConfigured(provider: ModelProviderId): void {
   if (provider === 'gemini' && !getGeminiApiKey()) {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Open Settings > Secrets in AI Studio or switch to a configured Custom API provider.'
+      'GEMINI_API_KEY is not configured yet. Open API Keys (Workflows → AI Engine) to add your Gemini key or connect a Custom API.'
     );
   }
-  if (provider === 'openai' && !process.env.OPENAI_API_KEY?.trim()) {
+  if (provider === 'openai' && !getSecretValue('OPENAI_API_KEY')) {
     throw new Error(
-      'OPENAI_API_KEY is not configured on the server. Add OPENAI_API_KEY in Settings > Secrets or choose another configured provider.'
+      'OPENAI_API_KEY is not configured yet. Open API Keys (Workflows → AI Engine) to add your OpenAI key or choose another provider.'
     );
   }
-  if (provider === 'anthropic' && !process.env.ANTHROPIC_API_KEY?.trim()) {
+  if (provider === 'anthropic' && !getSecretValue('ANTHROPIC_API_KEY')) {
     throw new Error(
-      'ANTHROPIC_API_KEY is not configured on the server. Add ANTHROPIC_API_KEY in Settings > Secrets or choose another configured provider.'
+      'ANTHROPIC_API_KEY is not configured yet. Open API Keys (Workflows → AI Engine) to add your Anthropic key or choose another provider.'
     );
   }
-  if (provider === 'local' && !process.env.OLLAMA_BASE_URL?.trim()) {
+  if (provider === 'local' && !getSecretValue('OLLAMA_BASE_URL')) {
     throw new Error(
-      'OLLAMA_BASE_URL is not configured on the server. Add OLLAMA_BASE_URL in Settings > Secrets or choose another configured provider.'
+      'OLLAMA_BASE_URL is not configured yet. Open API Keys (Workflows → AI Engine) to add your Ollama URL or choose another provider.'
     );
   }
   if (provider.startsWith('custom_')) {
@@ -759,7 +932,7 @@ export function assertProviderConfigured(provider: ModelProviderId): void {
     }
     if (cp.authEnvVar !== 'NONE' && !resolveSecretSlot(cp.authEnvVar)) {
       throw new Error(
-        `Server secret ${cp.authEnvVar} is not set for "${cp.name}". Add ${cp.authEnvVar} in AI Studio Settings > Secrets, or choose a configured secret slot.`
+        `Server secret ${cp.authEnvVar} is not set for "${cp.name}". Open API Keys & Settings to add ${cp.authEnvVar}, or choose a configured secret slot.`
       );
     }
   }
@@ -792,7 +965,7 @@ function createGeminiClient(): GoogleGenAI {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Open Settings > Secrets in AI Studio and add GEMINI_API_KEY to activate live AI employees.'
+      'GEMINI_API_KEY is not configured yet. Open API Keys & Settings in the top bar to add GEMINI_API_KEY or switch to OpenRouter/Custom API.'
     );
   }
   return new GoogleGenAI({
@@ -844,23 +1017,39 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
       if (!isTransientError(err) || attempt === maxAttempts) {
         throw err;
       }
-      const delayMs = 700 * attempt + Math.floor(Math.random() * 250);
+      const isRateLimit = /429|rate limit|RESOURCE_EXHAUSTED/i.test(
+        err instanceof Error ? err.message : String(err)
+      );
+      const baseMs = isRateLimit ? 1400 : 750;
+      const delayMs = baseMs * attempt + Math.floor(Math.random() * 350);
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
   throw lastError;
 }
 
-function extractCleanJsonText(raw: string): string {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced?.[1]) return fenced[1].trim();
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    return trimmed.slice(firstBrace, lastBrace + 1);
-  }
-  return trimmed;
+/**
+ * Strips reasoning tags, code fences, and trailing commas before parsing JSON from diverse LLM providers.
+ */
+export function extractCleanJsonText(raw: string): string {
+  const withoutThoughts = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, ' ')
+    .trim();
+  const fenced = withoutThoughts.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced?.[1] ?? withoutThoughts).trim();
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  const sliced =
+    firstBrace !== -1 && lastBrace > firstBrace
+      ? candidate.slice(firstBrace, lastBrace + 1)
+      : candidate;
+  return sliced.replace(/,\s*([}\]])/g, '$1');
+}
+
+export function parseJsonLenient<T>(raw: string): T {
+  const cleaned = extractCleanJsonText(raw);
+  return JSON.parse(cleaned) as T;
 }
 
 function buildCustomAuthHeaders(cp: CustomProviderRecord): Record<string, string> {
@@ -872,7 +1061,7 @@ function buildCustomAuthHeaders(cp: CustomProviderRecord): Record<string, string
     const secret = resolveSecretSlot(cp.authEnvVar);
     if (!secret) {
       throw new Error(
-        `Server secret ${cp.authEnvVar} is not configured for "${cp.name}". Add it in AI Studio Settings > Secrets.`
+        `Server secret ${cp.authEnvVar} is not configured for "${cp.name}". Open API Keys & Settings to add it.`
       );
     }
     headers[cp.authHeaderName] = cp.authScheme === 'Bearer' ? `Bearer ${secret}` : secret;
@@ -918,34 +1107,35 @@ async function callCustomProviderMessages(params: {
       ...params.messages,
     ];
 
-    const doFetch = async (includeJsonMode: boolean) =>
-      fetch(endpoint.toString(), {
-        method: 'POST',
-        headers,
-        redirect: 'error',
-        signal: AbortSignal.timeout(45_000),
-        body: JSON.stringify({
-          model: params.model,
-          messages: oaMessages,
-          ...(includeJsonMode ? { response_format: { type: 'json_object' } } : {}),
-        }),
-      });
+    const json = await withRetry(async () => {
+      const doFetch = async (includeJsonMode: boolean) =>
+        fetchWithoutRedirects(endpoint.toString(), {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(45_000),
+          body: JSON.stringify({
+            model: params.model,
+            messages: oaMessages,
+            ...(includeJsonMode ? { response_format: { type: 'json_object' } } : {}),
+          }),
+        });
 
-    let res = await doFetch(Boolean(params.expectJson));
-    if (!res.ok && res.status === 400 && params.expectJson) {
-      // Retry without response_format for providers that do not support json_object mode
-      res = await doFetch(false);
-    }
+      let res = await doFetch(Boolean(params.expectJson));
+      if (!res.ok && res.status === 400 && params.expectJson) {
+        // Retry without response_format for providers that do not support json_object mode
+        res = await doFetch(false);
+      }
 
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`${params.cp.name} request failed (${res.status}): ${errBody.slice(0, 220)}`);
-    }
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`${params.cp.name} request failed (${res.status}): ${errBody.slice(0, 220)}`);
+      }
 
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> }; text?: string }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-    };
+      return (await res.json()) as {
+        choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> }; text?: string }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+    }, 3);
     const msgContent = json.choices?.[0]?.message?.content;
     const rawText = (
       typeof msgContent === 'string'
@@ -966,10 +1156,9 @@ async function callCustomProviderMessages(params: {
   }
 
   if (params.cp.apiFormat === 'anthropic_compatible') {
-    const res = await fetch(endpoint.toString(), {
+    const res = await fetchWithoutRedirects(endpoint.toString(), {
       method: 'POST',
       headers,
-      redirect: 'error',
       signal: AbortSignal.timeout(45_000),
       body: JSON.stringify({
         model: params.model,
@@ -1002,10 +1191,9 @@ async function callCustomProviderMessages(params: {
 
   // Generic Custom JSON REST API
   const lastUserPrompt = params.messages[params.messages.length - 1]?.content ?? '';
-  const res = await fetch(endpoint.toString(), {
+  const res = await fetchWithoutRedirects(endpoint.toString(), {
     method: 'POST',
     headers,
-    redirect: 'error',
     signal: AbortSignal.timeout(45_000),
     body: JSON.stringify({
       model: params.model,
@@ -1123,33 +1311,36 @@ async function invokeModelCore<T = string>(
   }
 
   if (options.provider === 'openai') {
-    const key = process.env.OPENAI_API_KEY?.trim();
+    const key = getSecretValue('OPENAI_API_KEY');
     if (!key) {
-      throw new Error('OPENAI_API_KEY is not configured on the server. Select Google Gemini or configure the key.');
+      throw new Error('OPENAI_API_KEY is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify({
-        model: options.model,
-        messages: [
-          { role: 'system', content: options.systemInstruction },
-          { role: 'user', content: options.prompt },
-        ],
-        ...(options.expectJson ? { response_format: { type: 'json_object' } } : {}),
-      }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`OpenAI request failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model: options.model,
+          messages: [
+            { role: 'system', content: options.systemInstruction },
+            { role: 'user', content: options.prompt },
+          ],
+          ...(options.expectJson ? { response_format: { type: 'json_object' } } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`OpenAI request failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+    }, 2);
     const rawText = (json.choices?.[0]?.message?.content ?? '').trim();
     const promptTokens = json.usage?.prompt_tokens ?? 0;
     const completionTokens = json.usage?.completion_tokens ?? 0;
@@ -1169,34 +1360,37 @@ async function invokeModelCore<T = string>(
   }
 
   if (options.provider === 'anthropic') {
-    const key = process.env.ANTHROPIC_API_KEY?.trim();
+    const key = getSecretValue('ANTHROPIC_API_KEY');
     if (!key) {
-      throw new Error('ANTHROPIC_API_KEY is not configured on the server. Select Google Gemini or configure the key.');
+      throw new Error('ANTHROPIC_API_KEY is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: options.model,
-        max_tokens: 1024,
-        system: options.expectJson
-          ? `${options.systemInstruction}\nRespond with valid JSON ONLY.`
-          : options.systemInstruction,
-        messages: [{ role: 'user', content: options.prompt }],
-      }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Anthropic request failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model: options.model,
+          max_tokens: 1024,
+          system: options.expectJson
+            ? `${options.systemInstruction}\nRespond with valid JSON ONLY.`
+            : options.systemInstruction,
+          messages: [{ role: 'user', content: options.prompt }],
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Anthropic request failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+    }, 2);
     const rawText = (json.content?.find((c) => c.type === 'text')?.text ?? '').trim();
     const promptTokens = json.usage?.input_tokens ?? 0;
     const completionTokens = json.usage?.output_tokens ?? 0;
@@ -1216,34 +1410,37 @@ async function invokeModelCore<T = string>(
   }
 
   if (options.provider === 'local') {
-    const baseRaw = process.env.OLLAMA_BASE_URL?.trim();
+    const baseRaw = getSecretValue('OLLAMA_BASE_URL');
     if (!baseRaw) {
-      throw new Error('OLLAMA_BASE_URL is not configured on the server. Select Google Gemini or configure a local Ollama server.');
+      throw new Error('OLLAMA_BASE_URL is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
     const baseUrl = validateSafeOllamaBaseUrl(baseRaw);
     const endpoint = new URL('/api/chat', baseUrl);
-    const res = await fetch(endpoint.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: options.model,
-        stream: false,
-        format: options.expectJson ? 'json' : undefined,
-        messages: [
-          { role: 'system', content: options.systemInstruction },
-          { role: 'user', content: options.prompt },
-        ],
-      }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Ollama request failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      message?: { content?: string };
-      prompt_eval_count?: number;
-      eval_count?: number;
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch(endpoint.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model: options.model,
+          stream: false,
+          format: options.expectJson ? 'json' : undefined,
+          messages: [
+            { role: 'system', content: options.systemInstruction },
+            { role: 'user', content: options.prompt },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Ollama request failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        message?: { content?: string };
+        prompt_eval_count?: number;
+        eval_count?: number;
+      };
+    }, 2);
     const rawText = (json.message?.content ?? '').trim();
     const promptTokens = json.prompt_eval_count ?? 0;
     const completionTokens = json.eval_count ?? 0;
@@ -1433,31 +1630,34 @@ async function invokeChatModelCore(
   }
 
   if (options.provider === 'openai') {
-    const key = process.env.OPENAI_API_KEY?.trim();
+    const key = getSecretValue('OPENAI_API_KEY');
     if (!key) {
-      throw new Error('OPENAI_API_KEY is not configured on the server.');
+      throw new Error('OPENAI_API_KEY is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
     const messages = [
       { role: 'system', content: options.systemInstruction },
       ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
       { role: 'user', content: options.message },
     ];
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
-      },
-      body: JSON.stringify({ model: options.model, messages }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`OpenAI chat failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({ model: options.model, messages }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`OpenAI chat failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+    }, 2);
     const rawText = (json.choices?.[0]?.message?.content ?? '').trim();
     const promptTokens = json.usage?.prompt_tokens ?? 0;
     const completionTokens = json.usage?.completion_tokens ?? 0;
@@ -1475,36 +1675,39 @@ async function invokeChatModelCore(
   }
 
   if (options.provider === 'anthropic') {
-    const key = process.env.ANTHROPIC_API_KEY?.trim();
+    const key = getSecretValue('ANTHROPIC_API_KEY');
     if (!key) {
-      throw new Error('ANTHROPIC_API_KEY is not configured on the server.');
+      throw new Error('ANTHROPIC_API_KEY is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
     const messages = [
       ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
       { role: 'user', content: options.message },
     ];
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: options.model,
-        max_tokens: 1024,
-        system: options.systemInstruction,
-        messages,
-      }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Anthropic chat failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model: options.model,
+          max_tokens: 1024,
+          system: options.systemInstruction,
+          messages,
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Anthropic chat failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+    }, 2);
     const rawText = (json.content?.find((c) => c.type === 'text')?.text ?? '').trim();
     const promptTokens = json.usage?.input_tokens ?? 0;
     const completionTokens = json.usage?.output_tokens ?? 0;
@@ -1522,34 +1725,37 @@ async function invokeChatModelCore(
   }
 
   if (options.provider === 'local') {
-    const baseRaw = process.env.OLLAMA_BASE_URL?.trim();
+    const baseRaw = getSecretValue('OLLAMA_BASE_URL');
     if (!baseRaw) {
-      throw new Error('OLLAMA_BASE_URL is not configured on the server.');
+      throw new Error('OLLAMA_BASE_URL is not configured. Open API Keys (Workflows → AI Engine) to add it.');
     }
     const baseUrl = validateSafeOllamaBaseUrl(baseRaw);
     const endpoint = new URL('/api/chat', baseUrl);
-    const res = await fetch(endpoint.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: options.model,
-        stream: false,
-        messages: [
-          { role: 'system', content: options.systemInstruction },
-          ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
-          { role: 'user', content: options.message },
-        ],
-      }),
-    });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`Ollama chat failed (${res.status}): ${errBody.slice(0, 200)}`);
-    }
-    const json = (await res.json()) as {
-      message?: { content?: string };
-      prompt_eval_count?: number;
-      eval_count?: number;
-    };
+    const json = await withRetry(async () => {
+      const res = await fetch(endpoint.toString(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(45_000),
+        body: JSON.stringify({
+          model: options.model,
+          stream: false,
+          messages: [
+            { role: 'system', content: options.systemInstruction },
+            ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
+            { role: 'user', content: options.message },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`Ollama chat failed (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      return (await res.json()) as {
+        message?: { content?: string };
+        prompt_eval_count?: number;
+        eval_count?: number;
+      };
+    }, 2);
     const rawText = (json.message?.content ?? '').trim();
     const promptTokens = json.prompt_eval_count ?? 0;
     const completionTokens = json.eval_count ?? 0;
@@ -1788,16 +1994,502 @@ export async function generateAgentSpeech(params: {
     throw formatFriendlyError(err);
   }
 
-  const audioBase64 = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  const inlinePart = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  const audioBase64 = inlinePart?.data;
   if (!audioBase64) {
     throw new Error('Voice synthesis returned no audio data.');
   }
 
+  const rawMime = (inlinePart?.mimeType ?? 'audio/wav').toLowerCase();
+  if (rawMime.includes('pcm') || rawMime.includes('l16')) {
+    const rateMatch = rawMime.match(/rate=(\d+)/);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+    const pcmBuf = Buffer.from(audioBase64, 'base64');
+    const wavBuf = wrapPcm16AsWav(pcmBuf, sampleRate, 1);
+    return {
+      audioBase64: wavBuf.toString('base64'),
+      mimeType: 'audio/wav',
+      voiceName,
+    };
+  }
+
   return {
     audioBase64,
-    mimeType: 'audio/wav',
+    mimeType: inlinePart?.mimeType || 'audio/wav',
     voiceName,
   };
+}
+
+export function wrapPcm16AsWav(pcmData: Buffer, sampleRate = 24000, channels = 1): Buffer {
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRate * channels * 2;
+  const blockAlign = channels * 2;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcmData.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write('data', 36);
+  header.writeUInt32LE(pcmData.length, 40);
+  return Buffer.concat([header, pcmData]);
+}
+
+export interface AgentToolDef {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export type ToolRunnerFn = (toolName: string, args: Record<string, unknown>) => Promise<string> | string;
+
+async function readOpenAiSseStream(
+  res: Response,
+  onDelta: (delta: string) => void
+): Promise<{ rawText: string; promptTokens: number; completionTokens: number; totalTokens: number }> {
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('Streaming response body unavailable.');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let rawText = '';
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let totalTokens = 0;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') continue;
+      try {
+        const evt = JSON.parse(dataStr) as {
+          choices?: Array<{ delta?: { content?: string } }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        };
+        const delta = evt.choices?.[0]?.delta?.content ?? '';
+        if (delta) {
+          rawText += delta;
+          onDelta(delta);
+        }
+        if (evt.usage) {
+          promptTokens = evt.usage.prompt_tokens ?? promptTokens;
+          completionTokens = evt.usage.completion_tokens ?? completionTokens;
+          totalTokens = evt.usage.total_tokens ?? promptTokens + completionTokens;
+        }
+      } catch {
+        // Ignore partial or non-JSON keepalive frames
+      }
+    }
+  }
+  return { rawText: rawText.trim(), promptTokens, completionTokens, totalTokens };
+}
+
+export async function invokeChatModelStream(
+  options: MultiTurnChatOptions & { onDelta: (delta: string) => void }
+): Promise<ModelInvocationResult<string>> {
+  const started = Date.now();
+  const recentHistory = options.history.slice(-14);
+
+  if (options.provider === 'gemini') {
+    try {
+      const ai = createGeminiClient();
+      const reqModel = (options.model || '').trim() || 'gemini-4-hydrogen';
+      const primaryModel = reqModel === 'gemini-3.1-flash-lite' ? 'gemini-3.5-flash-lite' : reqModel;
+      const contents = [
+        ...recentHistory.map((turn) => ({
+          role: turn.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: turn.text }],
+        })),
+        { role: 'user', parts: [{ text: options.message }] },
+      ];
+      const cfg: Record<string, unknown> = { systemInstruction: options.systemInstruction };
+      if (/^gemini-4-(hydrogen|neon|argon|carbon)$/.test(primaryModel)) {
+        cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+
+      const stream = await ai.models.generateContentStream({
+        model: primaryModel,
+        contents,
+        config: cfg,
+      });
+
+      let rawText = '';
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+      for await (const chunk of stream) {
+        const delta = chunk.text ?? '';
+        if (delta) {
+          rawText += delta;
+          options.onDelta(delta);
+        }
+        if (chunk.usageMetadata) {
+          promptTokens = chunk.usageMetadata.promptTokenCount ?? promptTokens;
+          completionTokens = chunk.usageMetadata.candidatesTokenCount ?? completionTokens;
+          totalTokens = chunk.usageMetadata.totalTokenCount ?? promptTokens + completionTokens;
+        }
+      }
+      const trimmed = rawText.trim();
+      if (!trimmed) throw new Error('Agent returned an empty response.');
+      return {
+        data: trimmed,
+        rawText: trimmed,
+        provider: 'gemini',
+        model: primaryModel,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        estimatedCostUsd: estimateUsdCost('gemini', primaryModel, promptTokens, completionTokens),
+        latencyMs: Date.now() - started,
+      };
+    } catch {
+      const fallback = await invokeChatModel(options);
+      options.onDelta(fallback.data);
+      return fallback;
+    }
+  }
+
+  if (options.provider === 'openai') {
+    const key = getSecretValue('OPENAI_API_KEY');
+    if (key) {
+      try {
+        const res = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+          signal: AbortSignal.timeout(45_000),
+          body: JSON.stringify({
+            model: options.model,
+            stream: true,
+            stream_options: { include_usage: true },
+            messages: [
+              { role: 'system', content: options.systemInstruction },
+              ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
+              { role: 'user', content: options.message },
+            ],
+          }),
+        });
+        if (res.ok) {
+          const parsed = await readOpenAiSseStream(res, options.onDelta);
+          if (parsed.rawText) {
+            return {
+              data: parsed.rawText,
+              rawText: parsed.rawText,
+              provider: 'openai',
+              model: options.model,
+              promptTokens: parsed.promptTokens,
+              completionTokens: parsed.completionTokens,
+              totalTokens: parsed.totalTokens,
+              estimatedCostUsd: estimateUsdCost(
+                'openai',
+                options.model,
+                parsed.promptTokens,
+                parsed.completionTokens
+              ),
+              latencyMs: Date.now() - started,
+            };
+          }
+        }
+      } catch {
+        // Fallback to non-stream invokeChatModel
+      }
+    }
+  }
+
+  if (options.provider.startsWith('custom_')) {
+    const cp = getCustomProvider(options.provider);
+    if (cp && cp.apiFormat === 'openai_compatible') {
+      try {
+        const endpoint = resolveCustomEndpointUrl(cp);
+        await assertSafeResolvedDestination(endpoint);
+        const headers = buildCustomAuthHeaders(cp);
+        const targetModel = options.model.trim() || cp.models[0] || 'default-model';
+        const res = await fetchWithoutRedirects(endpoint.toString(), {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(45_000),
+          body: JSON.stringify({
+            model: targetModel,
+            stream: true,
+            messages: [
+              { role: 'system', content: options.systemInstruction },
+              ...recentHistory.map((h) => ({ role: h.role, content: h.text })),
+              { role: 'user', content: options.message },
+            ],
+          }),
+        });
+        if (res.ok && (res.headers.get('content-type') || '').includes('text/event-stream')) {
+          const parsed = await readOpenAiSseStream(res, options.onDelta);
+          if (parsed.rawText) {
+            return {
+              data: parsed.rawText,
+              rawText: parsed.rawText,
+              provider: cp.id,
+              model: targetModel,
+              promptTokens: parsed.promptTokens,
+              completionTokens: parsed.completionTokens,
+              totalTokens: parsed.totalTokens,
+              estimatedCostUsd: estimateUsdCost(
+                cp.id,
+                targetModel,
+                parsed.promptTokens,
+                parsed.completionTokens
+              ),
+              latencyMs: Date.now() - started,
+            };
+          }
+        }
+      } catch {
+        // Fallback cleanly to non-stream
+      }
+    }
+  }
+
+  const res = await invokeChatModel(options);
+  options.onDelta(res.data);
+  return res;
+}
+
+export async function invokeModelStream(
+  options: StructuredCallOptions<string> & { onDelta: (delta: string) => void }
+): Promise<ModelInvocationResult<string>> {
+  return invokeChatModelStream({
+    provider: options.provider,
+    model: options.model,
+    systemInstruction: options.systemInstruction,
+    history: [],
+    message: options.prompt,
+    onDelta: options.onDelta,
+  });
+}
+
+/**
+ * Multi-step real LLM tool-calling loop (up to maxHops tool rounds).
+ * Supports Gemini functionDeclarations and OpenAI-compatible tool_calls;
+ * falls back cleanly to standard invokeModel when a provider/model doesn't support tools.
+ */
+export async function invokeModelWithTools(params: {
+  provider: ModelProviderId;
+  model: string;
+  systemInstruction: string;
+  prompt: string;
+  tools: AgentToolDef[];
+  runTool: ToolRunnerFn;
+  maxHops?: number;
+}): Promise<ModelInvocationResult<string>> {
+  const started = Date.now();
+  const maxHops = Math.min(4, Math.max(1, params.maxHops ?? 3));
+
+  if (params.provider === 'gemini' && params.tools.length > 0) {
+    try {
+      const ai = createGeminiClient();
+      const reqModel = (params.model || '').trim() || 'gemini-4-hydrogen';
+      const primaryModel = reqModel === 'gemini-3.1-flash-lite' ? 'gemini-3.5-flash-lite' : reqModel;
+
+      const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [
+        { role: 'user', parts: [{ text: params.prompt }] },
+      ];
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+
+      for (let hop = 0; hop < maxHops + 1; hop++) {
+        const res = await withRetry(
+          () =>
+            ai.models.generateContent({
+              model: primaryModel,
+              contents: contents as unknown as string,
+              config: {
+                systemInstruction: params.systemInstruction,
+                ...(hop < maxHops
+                  ? {
+                      tools: [
+                        {
+                          functionDeclarations: params.tools.map((t) => ({
+                            name: t.name,
+                            description: t.description,
+                            parameters: t.parameters,
+                          })),
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            }),
+          2
+        );
+
+        promptTokens += res.usageMetadata?.promptTokenCount ?? 0;
+        completionTokens += res.usageMetadata?.candidatesTokenCount ?? 0;
+        totalTokens += res.usageMetadata?.totalTokenCount ?? 0;
+
+        const calls = res.functionCalls;
+        if (!calls || calls.length === 0 || hop === maxHops) {
+          const text = (res.text ?? '').trim();
+          if (!text) break;
+          return {
+            data: text,
+            rawText: text,
+            provider: 'gemini',
+            model: primaryModel,
+            promptTokens,
+            completionTokens,
+            totalTokens: totalTokens || promptTokens + completionTokens,
+            estimatedCostUsd: estimateUsdCost('gemini', primaryModel, promptTokens, completionTokens),
+            latencyMs: Date.now() - started,
+          };
+        }
+
+        const modelParts = res.candidates?.[0]?.content?.parts ?? [];
+        if (modelParts.length > 0) {
+          contents.push({ role: 'model', parts: modelParts as Array<Record<string, unknown>> });
+        }
+
+        const fnRespParts: Array<Record<string, unknown>> = [];
+        for (const call of calls) {
+          const toolName = call.name ?? '';
+          const args = (call.args ?? {}) as Record<string, unknown>;
+          const toolOut = await params.runTool(toolName, args);
+          fnRespParts.push({
+            functionResponse: {
+              name: toolName,
+              response: { result: toolOut },
+            },
+          });
+        }
+        contents.push({ role: 'user', parts: fnRespParts });
+      }
+    } catch {
+      // Fall through cleanly to single-shot invokeModel
+    }
+  }
+
+  if (
+    (params.provider === 'openai' ||
+      (params.provider.startsWith('custom_') &&
+        getCustomProvider(params.provider)?.apiFormat === 'openai_compatible')) &&
+    params.tools.length > 0
+  ) {
+    try {
+      const cp = params.provider.startsWith('custom_') ? getCustomProvider(params.provider) : undefined;
+      const endpoint = cp
+        ? resolveCustomEndpointUrl(cp)
+        : new URL('https://api.openai.com/v1/chat/completions');
+      if (cp) await assertSafeResolvedDestination(endpoint);
+      const headers = cp
+        ? buildCustomAuthHeaders(cp)
+        : {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getSecretValue('OPENAI_API_KEY') ?? ''}`,
+          };
+
+      const messages: Array<Record<string, unknown>> = [
+        { role: 'system', content: params.systemInstruction },
+        { role: 'user', content: params.prompt },
+      ];
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let totalTokens = 0;
+
+      for (let hop = 0; hop < maxHops + 1; hop++) {
+        const res = await fetchWithoutRedirects(endpoint.toString(), {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(45_000),
+          body: JSON.stringify({
+            model: params.model,
+            messages,
+            ...(hop < maxHops
+              ? {
+                  tools: params.tools.map((t) => ({
+                    type: 'function',
+                    function: {
+                      name: t.name,
+                      description: t.description,
+                      parameters: t.parameters,
+                    },
+                  })),
+                }
+              : {}),
+          }),
+        });
+        if (!res.ok) break;
+        const json = (await res.json()) as {
+          choices?: Array<{
+            message?: {
+              content?: string | null;
+              tool_calls?: Array<{
+                id: string;
+                function?: { name?: string; arguments?: string };
+              }>;
+            };
+          }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        };
+        promptTokens += json.usage?.prompt_tokens ?? 0;
+        completionTokens += json.usage?.completion_tokens ?? 0;
+        totalTokens += json.usage?.total_tokens ?? 0;
+
+        const msg = json.choices?.[0]?.message;
+        const toolCalls = msg?.tool_calls;
+        if (!toolCalls || toolCalls.length === 0 || hop === maxHops) {
+          const text = (msg?.content ?? '').trim();
+          if (!text) break;
+          return {
+            data: text,
+            rawText: text,
+            provider: params.provider,
+            model: params.model,
+            promptTokens,
+            completionTokens,
+            totalTokens: totalTokens || promptTokens + completionTokens,
+            estimatedCostUsd: estimateUsdCost(params.provider, params.model, promptTokens, completionTokens),
+            latencyMs: Date.now() - started,
+          };
+        }
+
+        messages.push({
+          role: 'assistant',
+          content: msg?.content ?? null,
+          tool_calls: toolCalls,
+        });
+        for (const tc of toolCalls) {
+          const fnName = tc.function?.name ?? '';
+          let parsedArgs: Record<string, unknown> = {};
+          try {
+            parsedArgs = JSON.parse(tc.function?.arguments || '{}') as Record<string, unknown>;
+          } catch {
+            parsedArgs = {};
+          }
+          const out = await params.runTool(fnName, parsedArgs);
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: out,
+          });
+        }
+      }
+    } catch {
+      // Fall through cleanly to single-shot invokeModel
+    }
+  }
+
+  return invokeModel<string>({
+    provider: params.provider,
+    model: params.model,
+    systemInstruction: params.systemInstruction,
+    prompt: params.prompt,
+  });
 }
 
 export { Type };

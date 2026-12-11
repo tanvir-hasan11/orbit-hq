@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { DepartmentConfig, DepartmentId, EmployeeRecord } from '../shared/types.ts';
+import { EmployeePortrait } from './EmployeePortrait.tsx';
 
 interface QuickSearchModalProps {
   open: boolean;
@@ -27,12 +28,6 @@ interface QuickSearchModalProps {
   onOpenCommand: () => void;
   onOpenMeetings: () => void;
   onOpenApprovals: () => void;
-}
-
-function getInitials(name: string): string {
-  const parts = name.replace(/^Dr\.\s+/i, '').trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
 }
 
 export function QuickSearchModal({
@@ -136,6 +131,13 @@ export function QuickSearchModal({
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && matchedEmployees.length > 0) {
+                    e.preventDefault();
+                    onClose();
+                    onSelectEmployee(matchedEmployees[0].id, false);
+                  }
+                }}
                 placeholder="Search 104 AI staff, wings, or jump to actions..."
                 className="flex-1 min-w-0 bg-transparent text-base sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
               />
@@ -278,14 +280,7 @@ export function QuickSearchModal({
                           }}
                           className="flex items-center gap-3 min-w-0 flex-1 text-left"
                         >
-                          <span
-                            className="w-8 h-8 rounded-lg shrink-0 flex items-center justify-center text-[11px] font-display font-semibold text-white ring-1 ring-white/15"
-                            style={{
-                              backgroundColor: `#${emp.appearance.shirtColor.toString(16).padStart(6, '0')}`,
-                            }}
-                          >
-                            {getInitials(emp.name)}
-                          </span>
+                          <EmployeePortrait employee={emp} size="md" />
                           <div className="min-w-0">
                             <p className="text-xs font-medium text-zinc-100 truncate">{emp.name}</p>
                             <p className="text-[11px] text-zinc-400 truncate">

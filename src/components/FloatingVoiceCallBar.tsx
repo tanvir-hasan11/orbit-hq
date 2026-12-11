@@ -19,6 +19,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { LiveVoiceCallController } from '../hooks/useLiveVoiceCall.ts';
+import { EmployeePortrait } from './EmployeePortrait.tsx';
 import type { DepartmentConfig, EmployeeRecord } from '../shared/types.ts';
 
 interface FloatingVoiceCallBarProps {
@@ -36,12 +37,6 @@ function formatDuration(totalSec: number): string {
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function getInitials(name: string): string {
-  const parts = name.replace(/^Dr\.\s+/i, '').trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
 }
 
 export function FloatingVoiceCallBar({
@@ -130,14 +125,7 @@ export function FloatingVoiceCallBar({
               className="flex items-center gap-2.5 min-w-0 flex-1 text-left group"
             >
               <div className="relative shrink-0">
-                <span
-                  className="w-9 h-9 rounded-xl flex items-center justify-center text-xs font-display font-bold text-white ring-1 ring-white/20"
-                  style={{
-                    backgroundColor: `#${employee.appearance.shirtColor.toString(16).padStart(6, '0')}`,
-                  }}
-                >
-                  {getInitials(employee.name)}
-                </span>
+                <EmployeePortrait employee={employee} size="md" className="w-9 h-9 rounded-xl" />
               </div>
 
               <div className="min-w-0 flex-1">

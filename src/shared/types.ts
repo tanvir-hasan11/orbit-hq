@@ -22,6 +22,12 @@ export type ModelProviderId = BuiltInProviderId | `custom_${string}`;
 
 export type CustomApiFormat = 'openai_compatible' | 'anthropic_compatible' | 'custom_json';
 
+export type BuiltInSecretSlotId =
+  | 'GEMINI_API_KEY'
+  | 'OPENAI_API_KEY'
+  | 'ANTHROPIC_API_KEY'
+  | 'OLLAMA_BASE_URL';
+
 export type CustomSecretSlotId =
   | 'NONE'
   | 'CUSTOM_API_KEY'
@@ -37,10 +43,14 @@ export type CustomSecretSlotId =
   | 'FIREWORKS_API_KEY'
   | 'PERPLEXITY_API_KEY';
 
+export type AnySecretSlotId = BuiltInSecretSlotId | CustomSecretSlotId;
+
 export interface SecretSlotStatus {
-  envVar: CustomSecretSlotId;
+  envVar: AnySecretSlotId;
   label: string;
   configured: boolean;
+  source?: 'env' | 'vault' | 'none';
+  maskedPreview?: string;
 }
 
 export interface CustomProviderRecord {
@@ -82,6 +92,7 @@ export interface EmployeeAppearance {
   hairColor: number;
   shirtColor: number;
   accentColor: number;
+  style?: 'feminine' | 'masculine';
 }
 
 export interface AgentMemoryEntry {
@@ -158,6 +169,19 @@ export interface ToolExecutionRecord {
   createdAt: string;
 }
 
+export type DirectiveScope = 'auto' | 'all' | 'selected';
+
+export interface DepartmentSubmissionReview {
+  departmentId: DepartmentId;
+  managerId: string;
+  managerName: string;
+  summary: string;
+  verifiedCount: number;
+  totalCount: number;
+  qaStatus: 'verified' | 'partial' | 'failed';
+  reviewedAt: string;
+}
+
 export interface SubTaskRecord {
   id: string;
   directiveId: string;
@@ -170,6 +194,9 @@ export interface SubTaskRecord {
   deliverable: string;
   tokensUsed: number;
   costUsd: number;
+  qaVerified?: boolean;
+  qaNote?: string;
+  attempts?: number;
   startedAt?: string;
   completedAt?: string;
 }
@@ -210,10 +237,13 @@ export interface MeetingSession {
   directiveId: string;
   title: string;
   agenda?: string;
+  mode?: 'autonomous' | 'interactive';
   location: 'conference_room' | DepartmentId;
   participantIds: string[];
   active: boolean;
   roundsPlanned?: number;
+  provider?: ModelProviderId;
+  model?: string;
   minutesSummary?: string;
   actionItems?: string[];
   transcript: Array<{
@@ -222,6 +252,7 @@ export interface MeetingSession {
     role: string;
     message: string;
     timestamp: string;
+    isUser?: boolean;
   }>;
   startedAt: string;
   endedAt?: string;
@@ -232,12 +263,16 @@ export interface DirectiveRecord {
   title: string;
   prompt: string;
   status: 'running' | 'awaiting_approval' | 'completed' | 'rejected' | 'failed';
+  cancelled?: boolean;
+  scope?: DirectiveScope;
+  targetDepartments?: DepartmentId[];
   provider: ModelProviderId;
   model: string;
   ceoBrief: string;
   finalSynthesis: string;
   departmentsInvolved: DepartmentId[];
   subtasks: SubTaskRecord[];
+  departmentReviews?: DepartmentSubmissionReview[];
   totalTokens: number;
   estimatedCostUsd: number;
   createdAt: string;
@@ -245,6 +280,14 @@ export interface DirectiveRecord {
 }
 
 export type ScheduleCadence = 'manual' | 'every_5m' | 'every_15m' | 'hourly' | 'daily';
+
+export interface WorkflowRunLog {
+  directiveId: string;
+  status: string;
+  startedAt: string;
+  tokens: number;
+  costUsd: number;
+}
 
 export interface ScheduledWorkflow {
   id: string;
@@ -255,16 +298,31 @@ export interface ScheduledWorkflow {
   model: string;
   requireApprovalGate: boolean;
   enabled: boolean;
+  followUpMeeting?: boolean;
   runCount: number;
   lastRunAt: string | null;
   nextRunAt: string | null;
+  runHistory?: WorkflowRunLog[];
   createdAt: string;
+}
+
+export interface KnowledgeArtifact {
+  id: string;
+  title: string;
+  content: string;
+  departmentId: DepartmentId | 'all';
+  tags: string[];
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface GovernancePolicy {
   budgetCapUsd: number;
   autoGateOverBudget: boolean;
   autoGateHighRisk: boolean;
+  hardBudgetStop?: boolean;
+  notificationWebhookUrl?: string;
   maxSpecialistsPerDepartment: 1 | 2;
   defaultProvider: ModelProviderId;
   defaultExecutiveModel: string;
@@ -343,6 +401,7 @@ export interface OfficeStateSnapshot {
   usageLedger: UsageLedgerEntry[];
   toolExecutions: ToolExecutionRecord[];
   workflows: ScheduledWorkflow[];
+  knowledgeArtifacts: KnowledgeArtifact[];
   governance: GovernancePolicy;
   executiveMembers: ExecutiveMember[];
   connectedViewers: number;
@@ -357,15 +416,18 @@ export type ServerWsMessage =
   | { type: 'office:snapshot'; payload: OfficeStateSnapshot }
   | { type: 'agent:updated'; payload: EmployeeRecord }
   | { type: 'agent:chat'; payload: EmployeeChatMessage }
+  | { type: 'agent:chat_delta'; payload: { employeeId: string; messageId: string; delta: string; done: boolean } }
   | { type: 'agent:chat_cleared'; payload: { employeeId: string } }
   | { type: 'agent:speech'; payload: AgentSpeechBubble }
   | { type: 'directive:updated'; payload: DirectiveRecord }
+  | { type: 'directive:synth_delta'; payload: { directiveId: string; delta: string; done: boolean } }
   | { type: 'approval:updated'; payload: ApprovalItem }
   | { type: 'meeting:updated'; payload: MeetingSession }
   | { type: 'usage:recorded'; payload: UsageLedgerEntry }
   | { type: 'tool:executed'; payload: ToolExecutionRecord }
   | { type: 'workflow:updated'; payload: ScheduledWorkflow }
   | { type: 'workflow:deleted'; payload: { id: string } }
+  | { type: 'knowledge:updated'; payload: KnowledgeArtifact[] }
   | { type: 'governance:updated'; payload: GovernancePolicy }
   | { type: 'providers:updated'; payload: { providers: ProviderCapability[]; secretSlots: SecretSlotStatus[] } }
   | { type: 'executives:updated'; payload: ExecutiveMember[] }

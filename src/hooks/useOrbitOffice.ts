@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase.ts';
 import {
+  deleteMemoryFromFirestore,
   deleteWorkflowFromFirestore,
   loadCloudHistorySummary,
   persistApprovalToFirestore,
@@ -12,19 +19,41 @@ import {
   type SavedCloudHistory,
 } from '../lib/firestoreSync.ts';
 import type {
+  AgentMemoryEntry,
   AgentSpeechBubble,
+  AnySecretSlotId,
   CustomApiFormat,
   CustomSecretSlotId,
   DepartmentId,
+  DirectiveScope,
   EmployeeChatMessage,
   ExecutiveRole,
   GovernancePolicy,
+  KnowledgeArtifact,
   ModelProviderId,
   OfficeStateSnapshot,
+  ProviderCapability,
   ScheduleCadence,
   ScheduledWorkflow,
+  SecretSlotStatus,
   ServerWsMessage,
 } from '../shared/types.ts';
+
+async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  const currentUser = auth.currentUser;
+  if (currentUser) {
+    try {
+      const token = await currentUser.getIdToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    } catch {
+      // Proceed without bearer if token retrieval fails
+    }
+  }
+  return fetch(input, { ...init, headers });
+}
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
 
@@ -36,10 +65,14 @@ export function useOrbitOffice() {
   const [authReady, setAuthReady] = useState(false);
   const [cloudHistory, setCloudHistory] = useState<SavedCloudHistory | null>(null);
   const [speechBubbles, setSpeechBubbles] = useState<AgentSpeechBubble[]>([]);
+  const [streamingChatMap, setStreamingChatMap] = useState<
+    Record<string, { messageId: string; text: string }>
+  >({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const syncedUsageIds = useRef<Set<string>>(new Set());
+  const syncedMemoryIds = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (firebaseUser) => {
@@ -62,11 +95,12 @@ export function useOrbitOffice() {
   }, [authReady, user]);
 
   useEffect(() => {
+    if (!authReady) return;
     let disposed = false;
 
     const fetchFallbackSnapshot = async () => {
       try {
-        const res = await fetch('/api/office/state');
+        const res = await apiFetch('/api/office/state');
         if (res.ok) {
           const data = (await res.json()) as OfficeStateSnapshot;
           if (!disposed) setSnapshot(data);
@@ -76,10 +110,20 @@ export function useOrbitOffice() {
       }
     };
 
-    const connect = () => {
+    const connect = async () => {
       if (disposed) return;
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      let tokenParam = '';
+      if (auth.currentUser) {
+        try {
+          const token = await auth.currentUser.getIdToken();
+          if (token) tokenParam = `?token=${encodeURIComponent(token)}`;
+        } catch {
+          // Ignore token retrieval failure
+        }
+      }
+      if (disposed) return;
+      const wsUrl = `${protocol}//${window.location.host}/ws${tokenParam}`;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -106,8 +150,42 @@ export function useOrbitOffice() {
                   ),
                 };
               });
+              if (auth.currentUser?.emailVerified && Array.isArray(msg.payload.memory)) {
+                for (const mem of msg.payload.memory) {
+                  if (!syncedMemoryIds.current.has(mem.id)) {
+                    syncedMemoryIds.current.add(mem.id);
+                    void persistMemoryToFirestore(mem).catch(() => {});
+                  }
+                }
+              }
+              break;
+            case 'agent:chat_delta':
+              setStreamingChatMap((prev) => {
+                const empId = msg.payload.employeeId;
+                if (msg.payload.done) {
+                  if (!prev[empId]) return prev;
+                  const next = { ...prev };
+                  delete next[empId];
+                  return next;
+                }
+                const existing = prev[empId];
+                const nextText =
+                  existing && existing.messageId === msg.payload.messageId
+                    ? existing.text + msg.payload.delta
+                    : msg.payload.delta;
+                return {
+                  ...prev,
+                  [empId]: { messageId: msg.payload.messageId, text: nextText },
+                };
+              });
               break;
             case 'agent:chat':
+              setStreamingChatMap((prev) => {
+                if (!prev[msg.payload.employeeId]) return prev;
+                const next = { ...prev };
+                delete next[msg.payload.employeeId];
+                return next;
+              });
               setSnapshot((prev) => {
                 if (!prev) return prev;
                 const empId = msg.payload.employeeId;
@@ -123,6 +201,12 @@ export function useOrbitOffice() {
               });
               break;
             case 'agent:chat_cleared':
+              setStreamingChatMap((prev) => {
+                if (!prev[msg.payload.employeeId]) return prev;
+                const next = { ...prev };
+                delete next[msg.payload.employeeId];
+                return next;
+              });
               setSnapshot((prev) => {
                 if (!prev) return prev;
                 return {
@@ -143,6 +227,21 @@ export function useOrbitOffice() {
                 return [...fresh, msg.payload].slice(-12);
               });
               break;
+            case 'directive:synth_delta':
+              if (!msg.payload.done && msg.payload.delta) {
+                setSnapshot((prev) => {
+                  if (!prev) return prev;
+                  return {
+                    ...prev,
+                    directives: prev.directives.map((d) =>
+                      d.id === msg.payload.directiveId
+                        ? { ...d, finalSynthesis: (d.finalSynthesis || '') + msg.payload.delta }
+                        : d
+                    ),
+                  };
+                });
+              }
+              break;
             case 'directive:updated':
               setSnapshot((prev) => {
                 if (!prev) return prev;
@@ -158,7 +257,8 @@ export function useOrbitOffice() {
                 auth.currentUser?.emailVerified &&
                 (msg.payload.status === 'completed' ||
                   msg.payload.status === 'awaiting_approval' ||
-                  msg.payload.status === 'rejected')
+                  msg.payload.status === 'rejected' ||
+                  msg.payload.status === 'failed')
               ) {
                 void persistDirectiveToFirestore(msg.payload).catch(() => {});
               }
@@ -252,6 +352,9 @@ export function useOrbitOffice() {
             case 'executives:updated':
               setSnapshot((prev) => (prev ? { ...prev, executiveMembers: msg.payload } : prev));
               break;
+            case 'knowledge:updated':
+              setSnapshot((prev) => (prev ? { ...prev, knowledgeArtifacts: msg.payload } : prev));
+              break;
             case 'presence:updated':
               setSnapshot((prev) =>
                 prev ? { ...prev, connectedViewers: msg.payload.connectedViewers } : prev
@@ -289,7 +392,9 @@ export function useOrbitOffice() {
       ws.onclose = () => {
         if (disposed) return;
         setConnectionState('reconnecting');
-        reconnectTimerRef.current = window.setTimeout(connect, 2000);
+        reconnectTimerRef.current = window.setTimeout(() => {
+          void connect();
+        }, 2000);
       };
 
       ws.onerror = () => {
@@ -298,7 +403,7 @@ export function useOrbitOffice() {
     };
 
     void fetchFallbackSnapshot();
-    connect();
+    void connect();
 
     // Expire finished speech bubbles and 3D delegation arcs cleanly even when WS is quiet
     const expiryTimer = window.setInterval(() => {
@@ -323,13 +428,32 @@ export function useOrbitOffice() {
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
     };
-  }, []);
+  }, [authReady, user?.uid]);
 
   const signInWithGoogle = useCallback(async () => {
     try {
       setErrorBanner(null);
       await signInWithPopup(auth, googleProvider);
-    } catch (err) {
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'auth/popup-blocked') {
+        try {
+          await signInWithRedirect(auth, googleProvider);
+          return;
+        } catch (redirErr: unknown) {
+          setErrorBanner(
+            redirErr instanceof Error ? redirErr.message : 'Google redirect sign-in failed.'
+          );
+          return;
+        }
+      }
+      if (code === 'auth/unauthorized-domain') {
+        setErrorBanner(
+          `Google Sign-In needs "${window.location.hostname}" added in Firebase Console → Authentication → Settings → Authorized domains. Preview workspace & API Keys already work without signing in!`
+        );
+        return;
+      }
       setErrorBanner(err instanceof Error ? err.message : 'Google sign-in failed.');
     }
   }, []);
@@ -349,9 +473,11 @@ export function useOrbitOffice() {
       provider: ModelProviderId;
       model: string;
       requireApprovalGate: boolean;
+      scope?: DirectiveScope;
+      targetDepartments?: DepartmentId[];
     }) => {
       setErrorBanner(null);
-      const res = await fetch('/api/directives', {
+      const res = await apiFetch('/api/directives', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -367,6 +493,48 @@ export function useOrbitOffice() {
     []
   );
 
+  const cancelDirective = useCallback(async (directiveId: string) => {
+    setErrorBanner(null);
+    const res = await apiFetch(`/api/directives/${encodeURIComponent(directiveId)}/cancel`, {
+      method: 'POST',
+    });
+    const json = (await res.json()) as { error?: string };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to cancel directive.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+  }, []);
+
+  const retryDirective = useCallback(async (directiveId: string) => {
+    setErrorBanner(null);
+    const res = await apiFetch(`/api/directives/${encodeURIComponent(directiveId)}/retry`, {
+      method: 'POST',
+    });
+    const json = (await res.json()) as { directive?: unknown; error?: string };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to retry directive.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+    return json.directive;
+  }, []);
+
+  const retryDirectiveSubtask = useCallback(async (directiveId: string, subtaskId: string) => {
+    setErrorBanner(null);
+    const res = await apiFetch(
+      `/api/directives/${encodeURIComponent(directiveId)}/subtasks/${encodeURIComponent(subtaskId)}/retry`,
+      { method: 'POST' }
+    );
+    const json = (await res.json()) as { directive?: unknown; error?: string };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to retry department task.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+    return json.directive;
+  }, []);
+
   const conveneMeeting = useCallback(
     async (params: {
       title: string;
@@ -374,11 +542,12 @@ export function useOrbitOffice() {
       location: 'conference_room' | DepartmentId;
       participantIds: string[];
       rounds: 1 | 2;
+      mode?: 'autonomous' | 'interactive';
       provider: ModelProviderId;
       model: string;
     }) => {
       setErrorBanner(null);
-      const res = await fetch('/api/meetings/convene', {
+      const res = await apiFetch('/api/meetings/convene', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -394,10 +563,71 @@ export function useOrbitOffice() {
     []
   );
 
+  const sendMeetingMessage = useCallback(
+    async (params: {
+      meetingId: string;
+      message: string;
+      targetEmployeeIds?: string[];
+      replyMode?: 'all' | 'relevant';
+      provider?: ModelProviderId;
+      model?: string;
+    }) => {
+      setErrorBanner(null);
+      const res = await apiFetch(`/api/meetings/${encodeURIComponent(params.meetingId)}/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: params.message,
+          targetEmployeeIds: params.targetEmployeeIds,
+          replyMode: params.replyMode,
+          provider: params.provider,
+          model: params.model,
+        }),
+      });
+      const json = (await res.json()) as {
+        meeting?: unknown;
+        replies?: Array<{
+          employeeId: string;
+          employeeName: string;
+          role: string;
+          message: string;
+          timestamp: string;
+        }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        const msg = json.error || 'Failed to send meeting message.';
+        setErrorBanner(msg);
+        throw new Error(msg);
+      }
+      return json;
+    },
+    []
+  );
+
+  const concludeMeeting = useCallback(
+    async (params: { meetingId: string; provider?: ModelProviderId; model?: string }) => {
+      setErrorBanner(null);
+      const res = await apiFetch(`/api/meetings/${encodeURIComponent(params.meetingId)}/conclude`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: params.provider, model: params.model }),
+      });
+      const json = (await res.json()) as { meeting?: unknown; error?: string };
+      if (!res.ok) {
+        const msg = json.error || 'Failed to conclude meeting.';
+        setErrorBanner(msg);
+        throw new Error(msg);
+      }
+      return json.meeting;
+    },
+    []
+  );
+
   const submitApprovalDecision = useCallback(
     async (approvalId: string, decision: 'approved' | 'rejected', note: string) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
+      const res = await apiFetch(`/api/approvals/${encodeURIComponent(approvalId)}/decision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision, note }),
@@ -420,7 +650,7 @@ export function useOrbitOffice() {
       model: string;
     }) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/employees/${encodeURIComponent(params.employeeId)}/assign`, {
+      const res = await apiFetch(`/api/employees/${encodeURIComponent(params.employeeId)}/assign`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -448,7 +678,7 @@ export function useOrbitOffice() {
       model: string;
     }) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/employees/${encodeURIComponent(params.employeeId)}/chat`, {
+      const res = await apiFetch(`/api/employees/${encodeURIComponent(params.employeeId)}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -473,7 +703,7 @@ export function useOrbitOffice() {
 
   const clearAgentChat = useCallback(async (employeeId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/employees/${encodeURIComponent(employeeId)}/chat`, {
+    const res = await apiFetch(`/api/employees/${encodeURIComponent(employeeId)}/chat`, {
       method: 'DELETE',
     });
     const json = (await res.json()) as { error?: string };
@@ -485,7 +715,7 @@ export function useOrbitOffice() {
   }, []);
 
   const speakAgentText = useCallback(async (employeeId: string, text: string) => {
-    const res = await fetch(`/api/employees/${encodeURIComponent(employeeId)}/speak`, {
+    const res = await apiFetch(`/api/employees/${encodeURIComponent(employeeId)}/speak`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text }),
@@ -509,7 +739,7 @@ export function useOrbitOffice() {
   const updateEmployeeConfig = useCallback(
     async (employeeId: string, provider: ModelProviderId, modelId: string) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/employees/${encodeURIComponent(employeeId)}/config`, {
+      const res = await apiFetch(`/api/employees/${encodeURIComponent(employeeId)}/config`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider, modelId }),
@@ -524,37 +754,45 @@ export function useOrbitOffice() {
     []
   );
 
-  const saveEmployeeMemory = useCallback(async (employeeId: string, summary: string) => {
-    setErrorBanner(null);
-    const res = await fetch(`/api/employees/${encodeURIComponent(employeeId)}/memory`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ summary }),
-    });
-    const json = (await res.json()) as {
-      memory?: {
-        id: string;
-        employeeId: string;
-        directiveId: string;
-        summary: string;
-        category: 'instruction';
-        createdAt: string;
+  const saveEmployeeMemory = useCallback(
+    async (
+      employeeId: string,
+      summary: string,
+      category: AgentMemoryEntry['category'] = 'instruction'
+    ) => {
+      setErrorBanner(null);
+      const res = await apiFetch(`/api/employees/${encodeURIComponent(employeeId)}/memory`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary, category }),
+      });
+      const json = (await res.json()) as {
+        memory?: {
+          id: string;
+          employeeId: string;
+          directiveId: string;
+          summary: string;
+          category: AgentMemoryEntry['category'];
+          createdAt: string;
+        };
+        error?: string;
       };
-      error?: string;
-    };
-    if (!res.ok) {
-      const msg = json.error || 'Failed to save memory.';
-      setErrorBanner(msg);
-      throw new Error(msg);
-    }
-    if (json.memory && auth.currentUser?.emailVerified) {
-      void persistMemoryToFirestore(json.memory).catch(() => {});
-    }
-  }, []);
+      if (!res.ok) {
+        const msg = json.error || 'Failed to save memory.';
+        setErrorBanner(msg);
+        throw new Error(msg);
+      }
+      if (json.memory && auth.currentUser?.emailVerified) {
+        syncedMemoryIds.current.add(json.memory.id);
+        void persistMemoryToFirestore(json.memory).catch(() => {});
+      }
+    },
+    []
+  );
 
   const deleteEmployeeMemory = useCallback(async (employeeId: string, memoryId: string) => {
     setErrorBanner(null);
-    const res = await fetch(
+    const res = await apiFetch(
       `/api/employees/${encodeURIComponent(employeeId)}/memory/${encodeURIComponent(memoryId)}`,
       { method: 'DELETE' }
     );
@@ -563,6 +801,9 @@ export function useOrbitOffice() {
       const msg = json.error || 'Failed to delete memory.';
       setErrorBanner(msg);
       throw new Error(msg);
+    }
+    if (auth.currentUser?.emailVerified) {
+      void deleteMemoryFromFirestore(memoryId).catch(() => {});
     }
   }, []);
 
@@ -574,9 +815,10 @@ export function useOrbitOffice() {
       provider: ModelProviderId;
       model: string;
       requireApprovalGate: boolean;
+      followUpMeeting?: boolean;
     }) => {
       setErrorBanner(null);
-      const res = await fetch('/api/workflows', {
+      const res = await apiFetch('/api/workflows', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -597,7 +839,7 @@ export function useOrbitOffice() {
 
   const toggleWorkflow = useCallback(async (workflowId: string, enabled: boolean) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+    const res = await apiFetch(`/api/workflows/${encodeURIComponent(workflowId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -615,7 +857,7 @@ export function useOrbitOffice() {
 
   const runWorkflowNow = useCallback(async (workflowId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
+    const res = await apiFetch(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
       method: 'POST',
     });
     const json = (await res.json()) as { error?: string };
@@ -628,7 +870,7 @@ export function useOrbitOffice() {
 
   const deleteWorkflow = useCallback(async (workflowId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+    const res = await apiFetch(`/api/workflows/${encodeURIComponent(workflowId)}`, {
       method: 'DELETE',
     });
     const json = (await res.json()) as { error?: string };
@@ -642,9 +884,46 @@ export function useOrbitOffice() {
     }
   }, []);
 
+  const createKnowledgeArtifact = useCallback(
+    async (params: {
+      title: string;
+      content: string;
+      departmentId: DepartmentId | 'all';
+      tags?: string[];
+    }) => {
+      setErrorBanner(null);
+      const res = await apiFetch('/api/knowledge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const json = (await res.json()) as { artifact?: KnowledgeArtifact; error?: string };
+      if (!res.ok) {
+        const msg = json.error || 'Failed to save knowledge document.';
+        setErrorBanner(msg);
+        throw new Error(msg);
+      }
+      return json.artifact;
+    },
+    []
+  );
+
+  const deleteKnowledgeArtifact = useCallback(async (id: string) => {
+    setErrorBanner(null);
+    const res = await apiFetch(`/api/knowledge/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    const json = (await res.json()) as { error?: string };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to remove knowledge document.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+  }, []);
+
   const updateGovernance = useCallback(async (patch: Partial<GovernancePolicy>) => {
     setErrorBanner(null);
-    const res = await fetch('/api/governance/policy', {
+    const res = await apiFetch('/api/governance/policy', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -660,7 +939,7 @@ export function useOrbitOffice() {
   const addExecutiveMember = useCallback(
     async (name: string, email: string, role: ExecutiveRole) => {
       setErrorBanner(null);
-      const res = await fetch('/api/governance/members', {
+      const res = await apiFetch('/api/governance/members', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, email, role }),
@@ -677,7 +956,7 @@ export function useOrbitOffice() {
 
   const removeExecutiveMember = useCallback(async (memberId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/governance/members/${encodeURIComponent(memberId)}`, {
+    const res = await apiFetch(`/api/governance/members/${encodeURIComponent(memberId)}`, {
       method: 'DELETE',
     });
     const json = (await res.json()) as { error?: string };
@@ -702,7 +981,7 @@ export function useOrbitOffice() {
       outputPer1MUsd?: number;
     }) => {
       setErrorBanner(null);
-      const res = await fetch('/api/providers/custom', {
+      const res = await apiFetch('/api/providers/custom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -723,7 +1002,7 @@ export function useOrbitOffice() {
 
   const deleteCustomProvider = useCallback(async (providerId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/providers/custom/${encodeURIComponent(providerId)}`, {
+    const res = await apiFetch(`/api/providers/custom/${encodeURIComponent(providerId)}`, {
       method: 'DELETE',
     });
     const json = (await res.json()) as { error?: string };
@@ -736,7 +1015,7 @@ export function useOrbitOffice() {
 
   const testCustomProvider = useCallback(async (providerId: string) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/providers/custom/${encodeURIComponent(providerId)}/test`, {
+    const res = await apiFetch(`/api/providers/custom/${encodeURIComponent(providerId)}/test`, {
       method: 'POST',
     });
     const json = (await res.json()) as {
@@ -765,7 +1044,7 @@ export function useOrbitOffice() {
       scope: 'all' | DepartmentId;
     }) => {
       setErrorBanner(null);
-      const res = await fetch('/api/providers/apply-all', {
+      const res = await apiFetch('/api/providers/apply-all', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
@@ -787,7 +1066,7 @@ export function useOrbitOffice() {
   const addProviderModels = useCallback(
     async (providerId: ModelProviderId, models: string[]) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}/models`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/models`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ models }),
@@ -806,7 +1085,7 @@ export function useOrbitOffice() {
   const removeProviderModel = useCallback(
     async (providerId: ModelProviderId, model: string) => {
       setErrorBanner(null);
-      const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}/models`, {
+      const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/models`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model }),
@@ -822,7 +1101,7 @@ export function useOrbitOffice() {
   );
 
   const fetchProviderModels = useCallback(async (providerId: ModelProviderId) => {
-    const res = await fetch(`/api/providers/${encodeURIComponent(providerId)}/fetch-models`, {
+    const res = await apiFetch(`/api/providers/${encodeURIComponent(providerId)}/fetch-models`, {
       method: 'POST',
     });
     const json = (await res.json()) as { models?: string[]; error?: string };
@@ -832,9 +1111,64 @@ export function useOrbitOffice() {
     return json.models ?? [];
   }, []);
 
+  const saveSecretSlot = useCallback(async (slot: AnySecretSlotId, value: string) => {
+    setErrorBanner(null);
+    const res = await apiFetch('/api/secrets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot, value }),
+    });
+    const json = (await res.json()) as {
+      providers?: ProviderCapability[];
+      secretSlots?: SecretSlotStatus[];
+      governance?: GovernancePolicy;
+      error?: string;
+    };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to save API key.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+    if (json.providers && json.secretSlots) {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              providers: json.providers!,
+              secretSlots: json.secretSlots!,
+              governance: json.governance ?? prev.governance,
+            }
+          : prev
+      );
+    }
+  }, []);
+
+  const deleteSecretSlot = useCallback(async (slot: AnySecretSlotId) => {
+    setErrorBanner(null);
+    const res = await apiFetch(`/api/secrets/${encodeURIComponent(slot)}`, {
+      method: 'DELETE',
+    });
+    const json = (await res.json()) as {
+      providers?: ProviderCapability[];
+      secretSlots?: SecretSlotStatus[];
+      error?: string;
+    };
+    if (!res.ok) {
+      const msg = json.error || 'Failed to remove API key.';
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+    if (json.providers && json.secretSlots) {
+      setSnapshot((prev) =>
+        prev ? { ...prev, providers: json.providers!, secretSlots: json.secretSlots! } : prev
+      );
+    }
+  }, []);
+
   return {
     snapshot,
     speechBubbles,
+    streamingChatMap,
     connectionState,
     errorBanner,
     clearError: () => setErrorBanner(null),
@@ -844,7 +1178,12 @@ export function useOrbitOffice() {
     signInWithGoogle,
     signOutUser,
     issueDirective,
+    cancelDirective,
+    retryDirective,
+    retryDirectiveSubtask,
     conveneMeeting,
+    sendMeetingMessage,
+    concludeMeeting,
     submitApprovalDecision,
     assignDirectTask,
     sendAgentChat,
@@ -857,6 +1196,8 @@ export function useOrbitOffice() {
     toggleWorkflow,
     runWorkflowNow,
     deleteWorkflow,
+    createKnowledgeArtifact,
+    deleteKnowledgeArtifact,
     updateGovernance,
     addExecutiveMember,
     removeExecutiveMember,
@@ -867,5 +1208,7 @@ export function useOrbitOffice() {
     addProviderModels,
     removeProviderModel,
     fetchProviderModels,
+    saveSecretSlot,
+    deleteSecretSlot,
   };
 }

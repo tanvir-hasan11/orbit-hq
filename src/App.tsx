@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Command,
   Eye,
+  KeyRound,
   LogIn,
   LogOut,
   Maximize2,
@@ -32,29 +33,54 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { AnalyticsView } from './components/AnalyticsView.tsx';
-import { ApprovalsView } from './components/ApprovalsView.tsx';
+import { CampusRadarMinimap } from './components/CampusRadarMinimap.tsx';
 import { CeoCommandDrawer } from './components/CeoCommandDrawer.tsx';
 import {
   EmployeeInspector,
   type InspectorTab,
 } from './components/EmployeeInspector.tsx';
+import { EmployeePortrait } from './components/EmployeePortrait.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { FloatingVoiceCallBar } from './components/FloatingVoiceCallBar.tsx';
-import { MeetingsView } from './components/MeetingsView.tsx';
 import { MobileBottomSheet } from './components/MobileBottomSheet.tsx';
-import {
-  Office3DCanvas,
-  type Office3DHandle,
-} from './components/Office3DCanvas.tsx';
+import type { Office3DHandle } from './components/Office3DCanvas.tsx';
 import { QuickSearchModal } from './components/QuickSearchModal.tsx';
-import { WorkflowsGovernanceView } from './components/WorkflowsGovernanceView.tsx';
 import { useLiveVoiceCall } from './hooks/useLiveVoiceCall.ts';
 import { useOrbitOffice } from './hooks/useOrbitOffice.ts';
 import type { CameraPresetId, LightingMoodId } from './three/officeMath.ts';
 import type { DepartmentId, EmployeeRecord } from './shared/types.ts';
 
-type WorkspaceTab = 'office' | 'meetings' | 'workflows' | 'approvals' | 'analytics';
+const Office3DCanvas = lazy(() =>
+  import('./components/Office3DCanvas.tsx').then((m) => ({ default: m.Office3DCanvas }))
+);
+const MeetingsView = lazy(() =>
+  import('./components/MeetingsView.tsx').then((m) => ({ default: m.MeetingsView }))
+);
+const WorkflowsGovernanceView = lazy(() =>
+  import('./components/WorkflowsGovernanceView.tsx').then((m) => ({
+    default: m.WorkflowsGovernanceView,
+  }))
+);
+const ApprovalsView = lazy(() =>
+  import('./components/ApprovalsView.tsx').then((m) => ({ default: m.ApprovalsView }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView.tsx').then((m) => ({ default: m.AnalyticsView }))
+);
+const WorkHubView = lazy(() =>
+  import('./components/WorkHubView.tsx').then((m) => ({ default: m.WorkHubView }))
+);
+
+function ViewChunkFallback({ label }: { label: string }) {
+  return (
+    <div className="w-full h-full min-h-[240px] flex flex-col items-center justify-center gap-3 text-xs text-zinc-400">
+      <div className="w-7 h-7 rounded-full border-2 border-[#C9A461]/30 border-t-[#C9A461] animate-spin" />
+      <span>{label}</span>
+    </div>
+  );
+}
+
+type WorkspaceTab = 'office' | 'tasks' | 'meetings' | 'approvals' | 'workflows' | 'analytics';
 type RightDrawerMode = 'ceo' | 'employee' | 'activity';
 type MobileSheetMode = 'closed' | 'directory' | 'ceo' | 'employee' | 'activity';
 type RosterQuickFilter = 'all' | 'active' | 'chats';
@@ -68,16 +94,6 @@ interface LiveToast {
   onAction?: () => void;
 }
 
-function getInitials(name: string): string {
-  const parts = name.replace(/^Dr\.\s+/i, '').trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
-}
-
-function intToHex(color: number): string {
-  return `#${color.toString(16).padStart(6, '0')}`;
-}
-
 function EmployeeAvatar({
   employee,
   size = 'md',
@@ -85,34 +101,14 @@ function EmployeeAvatar({
   employee: EmployeeRecord;
   size?: 'sm' | 'md' | 'lg';
 }) {
-  const bgHex = intToHex(employee.appearance.shirtColor);
-  const ringClass =
-    employee.tier === 'ceo'
-      ? 'ring-1 ring-[#C9A461]/85'
-      : employee.tier === 'manager'
-        ? 'ring-1 ring-[#6B93E8]/70'
-        : 'ring-1 ring-white/12';
-  const sizeClass =
-    size === 'lg'
-      ? 'w-10 h-10 rounded-xl text-xs'
-      : size === 'sm'
-        ? 'w-7 h-7 rounded-md text-[10px]'
-        : 'w-8 h-8 rounded-lg text-[11px]';
-  return (
-    <span
-      className={`${sizeClass} shrink-0 flex items-center justify-center font-display font-semibold text-white/95 ${ringClass}`}
-      style={{ backgroundColor: bgHex }}
-      aria-hidden="true"
-    >
-      {getInitials(employee.name)}
-    </span>
-  );
+  return <EmployeePortrait employee={employee} size={size} />;
 }
 
 function OrbitHqShell() {
   const {
     snapshot,
     speechBubbles,
+    streamingChatMap,
     connectionState,
     errorBanner,
     clearError,
@@ -121,7 +117,12 @@ function OrbitHqShell() {
     signInWithGoogle,
     signOutUser,
     issueDirective,
+    cancelDirective,
+    retryDirective,
+    retryDirectiveSubtask,
     conveneMeeting,
+    sendMeetingMessage,
+    concludeMeeting,
     submitApprovalDecision,
     assignDirectTask,
     sendAgentChat,
@@ -134,6 +135,8 @@ function OrbitHqShell() {
     toggleWorkflow,
     runWorkflowNow,
     deleteWorkflow,
+    createKnowledgeArtifact,
+    deleteKnowledgeArtifact,
     updateGovernance,
     addExecutiveMember,
     removeExecutiveMember,
@@ -144,6 +147,8 @@ function OrbitHqShell() {
     addProviderModels,
     removeProviderModel,
     fetchProviderModels,
+    saveSecretSlot,
+    deleteSecretSlot,
   } = useOrbitOffice();
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('office');
@@ -180,6 +185,7 @@ function OrbitHqShell() {
   const usageLedger = snapshot?.usageLedger ?? [];
   const toolExecutions = snapshot?.toolExecutions ?? [];
   const workflows = snapshot?.workflows ?? [];
+  const knowledgeArtifacts = snapshot?.knowledgeArtifacts ?? [];
   const governance = snapshot?.governance ?? {
     budgetCapUsd: 2.0,
     autoGateOverBudget: true,
@@ -270,17 +276,20 @@ function OrbitHqShell() {
     }, 5200);
   }, []);
 
-  // Global Cmd+K / Ctrl+K quick search shortcut
+  // Global Cmd+K / Ctrl+K quick search & Escape dismissal shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setQuickSearchOpen((prev) => !prev);
+      } else if (e.key === 'Escape' && !quickSearchOpen) {
+        setMobilePeekEmployeeId(null);
+        setMobileSheet('closed');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [quickSearchOpen]);
 
   // Real WebSocket-driven toast alerts for new pending approvals or completed directives
   useEffect(() => {
@@ -780,7 +789,7 @@ function OrbitHqShell() {
                 ${totalSessionCost.toFixed(4)}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="truncate">{user ? user.email : 'Cloud Sync Off'}</span>
+              <span className="truncate">{user ? user.email : 'Workspace Ready · Sync Optional'}</span>
             </div>
             {user ? (
               <button
@@ -835,7 +844,7 @@ function OrbitHqShell() {
                 className="w-full min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-zinc-200 bg-[#1B202B] hover:bg-[#232938] border border-white/[0.09] rounded-lg transition-colors"
               >
                 <LogIn className="w-3.5 h-3.5" />
-                <span>Sign In for Cloud Sync</span>
+                <span>Google Sync (Optional)</span>
               </button>
             )}
           </div>
@@ -892,25 +901,37 @@ function OrbitHqShell() {
     mobileLabel: string;
     badge?: number;
     icon: typeof Building2;
+    showOnMobile?: boolean;
   }> = [
-    { id: 'office', label: 'Virtual Office', mobileLabel: 'Office', icon: Building2 },
+    { id: 'office', label: 'Virtual Office', mobileLabel: 'Office', icon: Building2, showOnMobile: true },
+    {
+      id: 'tasks',
+      label: 'Tasks & Outputs',
+      mobileLabel: 'Tasks',
+      badge: directives.filter((d) => d.status === 'running').length || undefined,
+      icon: Briefcase,
+      showOnMobile: true,
+    },
     {
       id: 'meetings',
       label: 'Meetings',
       mobileLabel: 'Meetings',
       badge: activeMeetingsCount > 0 ? activeMeetingsCount : undefined,
       icon: Users,
+      showOnMobile: true,
     },
-    { id: 'workflows', label: 'Workflows', mobileLabel: 'Workflows', icon: CalendarClock },
     {
       id: 'approvals',
       label: 'Approvals',
       mobileLabel: 'Approvals',
       badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
       icon: CheckSquare,
+      showOnMobile: true,
     },
-    { id: 'analytics', label: 'Analytics', mobileLabel: 'Analytics', icon: BarChart3 },
+    { id: 'workflows', label: 'AI & Settings', mobileLabel: 'Settings', icon: CalendarClock, showOnMobile: true },
+    { id: 'analytics', label: 'Analytics', mobileLabel: 'Analytics', icon: BarChart3, showOnMobile: false },
   ];
+  const mobileNavItems = navItems.filter((item) => item.showOnMobile);
 
   const peekDepartment = peekEmployee
     ? departments.find((d) => d.id === peekEmployee.departmentId)
@@ -933,9 +954,9 @@ function OrbitHqShell() {
           ORBIT HQ
         </button>
 
-        {/* Zone 2: Desktop 5 concise single-line navigation links with spring underline */}
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium h-full">
-          {navItems.map((item) => {
+        {/* Zone 2: Desktop concise single-line navigation links with spring underline */}
+        <nav className="hidden md:flex items-center gap-4 lg:gap-5 text-sm font-medium h-full">
+          {mobileNavItems.map((item) => {
             const isActive = activeTab === item.id;
             return (
               <button
@@ -962,8 +983,25 @@ function OrbitHqShell() {
           })}
         </nav>
 
-        {/* Zone 3: Single primary action CTA */}
-        <div className="shrink-0">
+        {/* Zone 3: Quick API Keys Settings + New Directive CTA */}
+        <div className="shrink-0 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('workflows');
+              window.setTimeout(() => {
+                document.getElementById('orbit-api-keys-settings')?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'start',
+                });
+              }, 80);
+            }}
+            title="Open API Keys & AI Engine Settings"
+            className="px-2.5 md:px-3 min-h-[40px] md:min-h-[36px] text-xs font-medium text-zinc-200 bg-[#1B202B] hover:bg-[#242B3A] border border-white/[0.1] rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#C9A461]" />
+            <span className="hidden sm:inline">API Keys</span>
+          </button>
           <motion.button
             type="button"
             whileTap={{ scale: 0.96 }}
@@ -1010,16 +1048,17 @@ function OrbitHqShell() {
       />
 
       {/* Live WebSocket Event Toast Notification */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            key={toast.id}
-            initial={{ opacity: 0, y: -14, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -10, scale: 0.96 }}
-            transition={{ type: 'spring', stiffness: 440, damping: 32 }}
-            className="fixed top-[60px] md:top-[68px] left-3 right-3 sm:left-auto sm:right-5 sm:w-[360px] z-[65] pointer-events-auto"
-          >
+      <div aria-live="polite" className="contents">
+        <AnimatePresence>
+          {toast && (
+            <motion.div
+              key={toast.id}
+              initial={{ opacity: 0, y: -14, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.96 }}
+              transition={{ type: 'spring', stiffness: 440, damping: 32 }}
+              className="fixed top-[60px] md:top-[68px] left-3 right-3 sm:left-auto sm:right-5 sm:w-[360px] z-[65] pointer-events-auto"
+            >
             <div
               className={`rounded-2xl px-4 py-3 bg-[#141820]/96 backdrop-blur-md border shadow-2xl shadow-black/75 flex items-center justify-between gap-3 ${
                 toast.tone === 'gold'
@@ -1066,9 +1105,10 @@ function OrbitHqShell() {
                 </button>
               </div>
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Main Content Area (Leaves bottom room on mobile for thumb nav bar + safe area) */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative pb-[calc(56px+env(safe-area-inset-bottom))] md:pb-0">
@@ -1223,27 +1263,38 @@ function OrbitHqShell() {
               {/* Three.js WebGL 3D Virtual Office Stage */}
               <div className="flex-1 min-h-0 relative">
                 {snapshot ? (
-                  <Office3DCanvas
-                    ref={officeRef}
-                    employees={employees}
-                    selectedEmployeeId={selectedEmployeeId}
-                    activeCallEmployeeId={isGlobalCallActive ? voiceCall.activeEmployeeId : null}
-                    isCallAgentSpeaking={voiceCall.isAgentSpeaking}
-                    callSubtitle={
-                      isGlobalCallActive && voiceCall.liveSubtitle?.role === 'assistant'
-                        ? voiceCall.liveSubtitle.text
-                        : null
-                    }
-                    delegationLinks={delegationLinks}
-                    speechBubbles={speechBubbles}
-                    conferenceActive={conferenceActive}
-                    onSelectEmployee={handleCanvasSelectEmployee}
-                  />
+                  <Suspense fallback={<ViewChunkFallback label="Loading ORBIT HQ 3D Virtual Office..." />}>
+                    <Office3DCanvas
+                      ref={officeRef}
+                      employees={employees}
+                      selectedEmployeeId={selectedEmployeeId}
+                      activeCallEmployeeId={isGlobalCallActive ? voiceCall.activeEmployeeId : null}
+                      isCallAgentSpeaking={voiceCall.isAgentSpeaking}
+                      callSubtitle={
+                        isGlobalCallActive && voiceCall.liveSubtitle?.role === 'assistant'
+                          ? voiceCall.liveSubtitle.text
+                          : null
+                      }
+                      delegationLinks={delegationLinks}
+                      speechBubbles={speechBubbles}
+                      conferenceActive={conferenceActive}
+                      onSelectEmployee={handleCanvasSelectEmployee}
+                      onSelectLocation={(loc) => handleFocusDepartment(loc)}
+                    />
+                  </Suspense>
                 ) : (
-                  <div className="w-full h-full flex flex-col items-center justify-center gap-3 text-sm text-zinc-400">
-                    <div className="w-8 h-8 rounded-full border-2 border-[#C9A461]/30 border-t-[#C9A461] animate-spin" />
-                    <span>Loading ORBIT HQ 3D Virtual Office...</span>
-                  </div>
+                  <ViewChunkFallback label="Loading ORBIT HQ 3D Virtual Office..." />
+                )}
+
+                {snapshot && (
+                  <CampusRadarMinimap
+                    departments={departments}
+                    employees={employees}
+                    selectedDepartment={selectedDeptFilter}
+                    selectedEmployeeId={selectedEmployeeId}
+                    conferenceActive={conferenceActive}
+                    onFocusDepartment={handleFocusDepartment}
+                  />
                 )}
 
                 {/* Real Live Action & Tap-to-Talk Mode Banner (Zero backdrop-blur over WebGL) */}
@@ -1679,6 +1730,8 @@ function OrbitHqShell() {
                     defaultModel={governance.defaultExecutiveModel}
                     pendingApprovalsCount={pendingApprovalsCount}
                     onIssueDirective={issueDirective}
+                    onCancelDirective={cancelDirective}
+                    onRetryDirective={retryDirective}
                     onSelectEmployee={(id) => handleSelectEmployee(id, true, true)}
                     onOpenApprovals={() => setActiveTab('approvals')}
                   />
@@ -1697,6 +1750,9 @@ function OrbitHqShell() {
                     activeCallEmployeeName={activeCallEmployee?.name ?? null}
                     geminiConfigured={geminiConfigured}
                     chatMessages={selectedEmployee ? (agentChats[selectedEmployee.id] ?? []) : []}
+                    streamingChatText={
+                      selectedEmployee ? (streamingChatMap[selectedEmployee.id]?.text ?? null) : null
+                    }
                     initialTab={inspectorTab}
                     onSendChat={sendAgentChat}
                     onClearChat={clearAgentChat}
@@ -1789,6 +1845,8 @@ function OrbitHqShell() {
                   defaultModel={governance.defaultExecutiveModel}
                   pendingApprovalsCount={pendingApprovalsCount}
                   onIssueDirective={issueDirective}
+                  onCancelDirective={cancelDirective}
+                  onRetryDirective={retryDirective}
                   onSelectEmployee={(id) => handleSelectEmployee(id, true, true)}
                   onOpenApprovals={() => {
                     setMobileSheet('closed');
@@ -1809,6 +1867,9 @@ function OrbitHqShell() {
                   activeCallEmployeeName={activeCallEmployee?.name ?? null}
                   geminiConfigured={geminiConfigured}
                   chatMessages={selectedEmployee ? (agentChats[selectedEmployee.id] ?? []) : []}
+                  streamingChatText={
+                    selectedEmployee ? (streamingChatMap[selectedEmployee.id]?.text ?? null) : null
+                  }
                   initialTab={inspectorTab}
                   onSendChat={sendAgentChat}
                   onClearChat={clearAgentChat}
@@ -1842,6 +1903,44 @@ function OrbitHqShell() {
         )}
 
         <AnimatePresence mode="wait">
+          {activeTab === 'tasks' && (
+            <motion.div
+              key="view-tasks"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-6"
+            >
+              <Suspense fallback={<ViewChunkFallback label="Loading Tasks & Submissions..." />}>
+                <WorkHubView
+                  directives={directives}
+                  employees={employees}
+                  departments={departments}
+                  providers={providers}
+                  defaultProvider={governance.defaultProvider}
+                  defaultModel={governance.defaultExecutiveModel}
+                  onIssueDirective={issueDirective}
+                  onRetryDirective={retryDirective}
+                  onRetrySubtask={retryDirectiveSubtask}
+                  onAssignDirectTask={assignDirectTask}
+                  onSaveToVault={createKnowledgeArtifact}
+                  onOpenEmployee={(empId, openVoice) => handleSelectEmployee(empId, true, openVoice)}
+                  onOpenSettings={() => {
+                    setActiveTab('workflows');
+                    window.setTimeout(() => {
+                      document.getElementById('orbit-api-keys-settings')?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'start',
+                      });
+                    }, 80);
+                  }}
+                  onOpenAnalytics={() => setActiveTab('analytics')}
+                />
+              </Suspense>
+            </motion.div>
+          )}
+
           {activeTab === 'meetings' && (
             <motion.div
               key="view-meetings"
@@ -1851,20 +1950,38 @@ function OrbitHqShell() {
               transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-6"
             >
-              <MeetingsView
-                meetings={meetings}
-                employees={employees}
-                departments={departments}
-                providers={providers}
-                defaultProvider={governance.defaultProvider}
-                defaultModel={governance.defaultExecutiveModel}
-                onConveneMeeting={conveneMeeting}
-                onWatchInOffice={(loc) => {
-                  setMobileSheet('closed');
-                  handleFocusDepartment(loc === 'conference_room' ? 'conference' : loc);
-                }}
-                onFocusEmployee={(id) => handleSelectEmployee(id, true, true)}
-              />
+              <Suspense fallback={<ViewChunkFallback label="Loading Meetings..." />}>
+                <MeetingsView
+                  meetings={meetings}
+                  employees={employees}
+                  departments={departments}
+                  providers={providers}
+                  defaultProvider={governance.defaultProvider}
+                  defaultModel={governance.defaultExecutiveModel}
+                  onConveneMeeting={conveneMeeting}
+                  onSendMeetingMessage={sendMeetingMessage}
+                  onConcludeMeeting={concludeMeeting}
+                  toolExecutions={toolExecutions}
+                  directivesCount={directives.length}
+                  knowledgeCount={knowledgeArtifacts.length}
+                  onOpenKnowledge={() => setActiveTab('workflows')}
+                  onLaunchTaskFromMeeting={async (promptText, scope = 'all') => {
+                    await issueDirective({
+                      prompt: promptText,
+                      provider: governance.defaultProvider,
+                      model: governance.defaultExecutiveModel,
+                      requireApprovalGate: false,
+                      scope,
+                    });
+                    setActiveTab('tasks');
+                  }}
+                  onWatchInOffice={(loc) => {
+                    setMobileSheet('closed');
+                    handleFocusDepartment(loc === 'conference_room' ? 'conference' : loc);
+                  }}
+                  onFocusEmployee={(id) => handleSelectEmployee(id, true, true)}
+                />
+              </Suspense>
             </motion.div>
           )}
 
@@ -1877,39 +1994,46 @@ function OrbitHqShell() {
               transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-6"
             >
-              <WorkflowsGovernanceView
-                workflows={workflows}
-                governance={governance}
-                executiveMembers={executiveMembers}
-                connectedViewers={connectedViewers}
-                providers={providers}
-                secretSlots={secretSlots}
-                employees={employees}
-                departments={departments}
-                onCreateWorkflow={createWorkflow}
-                onToggleWorkflow={toggleWorkflow}
-                onRunWorkflowNow={async (id) => {
-                  try {
-                    await runWorkflowNow(id);
-                    setActiveTab('office');
-                    setDrawerMode('ceo');
-                    setMobileSheet('ceo');
-                  } catch {
-                    // Error banner already shown by useOrbitOffice
-                  }
-                }}
-                onDeleteWorkflow={deleteWorkflow}
-                onUpdateGovernance={updateGovernance}
-                onAddExecutiveMember={addExecutiveMember}
-                onRemoveExecutiveMember={removeExecutiveMember}
-                onSaveCustomProvider={saveCustomProvider}
-                onDeleteCustomProvider={deleteCustomProvider}
-                onTestCustomProvider={testCustomProvider}
-                onApplyProviderToWorkspace={applyProviderToWorkspace}
-                onAddProviderModels={addProviderModels}
-                onRemoveProviderModel={removeProviderModel}
-                onFetchProviderModels={fetchProviderModels}
-              />
+              <Suspense fallback={<ViewChunkFallback label="Loading AI Engine & Governance..." />}>
+                <WorkflowsGovernanceView
+                  workflows={workflows}
+                  governance={governance}
+                  executiveMembers={executiveMembers}
+                  connectedViewers={connectedViewers}
+                  providers={providers}
+                  secretSlots={secretSlots}
+                  employees={employees}
+                  departments={departments}
+                  onCreateWorkflow={createWorkflow}
+                  onToggleWorkflow={toggleWorkflow}
+                  onRunWorkflowNow={async (id) => {
+                    try {
+                      await runWorkflowNow(id);
+                      setActiveTab('office');
+                      setDrawerMode('ceo');
+                      setMobileSheet('ceo');
+                    } catch {
+                      // Error banner already shown by useOrbitOffice
+                    }
+                  }}
+                  onDeleteWorkflow={deleteWorkflow}
+                  knowledgeArtifacts={knowledgeArtifacts}
+                  onCreateKnowledgeArtifact={createKnowledgeArtifact}
+                  onDeleteKnowledgeArtifact={deleteKnowledgeArtifact}
+                  onUpdateGovernance={updateGovernance}
+                  onAddExecutiveMember={addExecutiveMember}
+                  onRemoveExecutiveMember={removeExecutiveMember}
+                  onSaveCustomProvider={saveCustomProvider}
+                  onDeleteCustomProvider={deleteCustomProvider}
+                  onTestCustomProvider={testCustomProvider}
+                  onApplyProviderToWorkspace={applyProviderToWorkspace}
+                  onAddProviderModels={addProviderModels}
+                  onRemoveProviderModel={removeProviderModel}
+                  onFetchProviderModels={fetchProviderModels}
+                  onSaveSecretSlot={saveSecretSlot}
+                  onDeleteSecretSlot={deleteSecretSlot}
+                />
+              </Suspense>
             </motion.div>
           )}
 
@@ -1922,7 +2046,9 @@ function OrbitHqShell() {
               transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-6"
             >
-              <ApprovalsView approvals={approvals} onResolve={submitApprovalDecision} />
+              <Suspense fallback={<ViewChunkFallback label="Loading Approvals Queue..." />}>
+                <ApprovalsView approvals={approvals} onResolve={submitApprovalDecision} />
+              </Suspense>
             </motion.div>
           )}
 
@@ -1935,18 +2061,20 @@ function OrbitHqShell() {
               transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
               className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-6"
             >
-              <AnalyticsView
-                departments={departments}
-                employees={employees}
-                directives={directives}
-                usageLedger={usageLedger}
-                toolExecutions={toolExecutions}
-                governance={governance}
-                providers={providers}
-                cloudHistory={cloudHistory}
-                signedInEmail={user?.email ?? null}
-                onSignIn={signInWithGoogle}
-              />
+              <Suspense fallback={<ViewChunkFallback label="Loading Analytics..." />}>
+                <AnalyticsView
+                  departments={departments}
+                  employees={employees}
+                  directives={directives}
+                  usageLedger={usageLedger}
+                  toolExecutions={toolExecutions}
+                  governance={governance}
+                  providers={providers}
+                  cloudHistory={cloudHistory}
+                  signedInEmail={user?.email ?? null}
+                  onSignIn={signInWithGoogle}
+                />
+              </Suspense>
             </motion.div>
           )}
         </AnimatePresence>
@@ -1981,7 +2109,7 @@ function OrbitHqShell() {
         aria-label="Mobile workspace navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-[#101319]/96 backdrop-blur-md border-t border-white/[0.09] grid grid-cols-5 min-h-[56px] pb-safe"
       >
-        {navItems.map((item) => {
+        {mobileNavItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
           return (

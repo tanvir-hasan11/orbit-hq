@@ -3,24 +3,86 @@ import * as THREE from 'three';
 export interface OfficeTexturePack {
   slateFloorMap: THREE.CanvasTexture;
   slateFloorBumpMap: THREE.CanvasTexture;
+  slateFloorNormalMap: THREE.CanvasTexture;
   slateFloorRoughnessMap: THREE.CanvasTexture;
   walnutFloorMap: THREE.CanvasTexture;
   walnutFloorBumpMap: THREE.CanvasTexture;
+  walnutFloorNormalMap: THREE.CanvasTexture;
   walnutFloorRoughnessMap: THREE.CanvasTexture;
   carpetTileMap: THREE.CanvasTexture;
   carpetTileBumpMap: THREE.CanvasTexture;
+  carpetTileNormalMap: THREE.CanvasTexture;
   oakDeskMap: THREE.CanvasTexture;
   oakDeskBumpMap: THREE.CanvasTexture;
+  oakDeskNormalMap: THREE.CanvasTexture;
   mossWallMap: THREE.CanvasTexture;
   mossWallBumpMap: THREE.CanvasTexture;
+  mossWallNormalMap: THREE.CanvasTexture;
   skylineFacadeMap: THREE.CanvasTexture;
   skylineEmissiveMap: THREE.CanvasTexture;
   kpiWallMap: THREE.CanvasTexture;
   monitorScreens: THREE.CanvasTexture[];
   whiteboardMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
+  dustParticleMap: THREE.CanvasTexture;
   signTextures: Map<string, THREE.CanvasTexture>;
+  updateAnimatedScreens: (elapsed: number, hasActiveWork: boolean) => void;
   dispose: () => void;
+}
+
+/**
+ * Generates a tileable tangent-space RGB normal map from a grayscale height/bump canvas via Sobel gradients.
+ */
+function createNormalCanvasFromHeight(
+  heightCanvas: HTMLCanvasElement,
+  strength = 2.2
+): HTMLCanvasElement {
+  const w = heightCanvas.width;
+  const h = heightCanvas.height;
+  const srcCtx = heightCanvas.getContext('2d')!;
+  const src = srcCtx.getImageData(0, 0, w, h).data;
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext('2d')!;
+  const outImg = outCtx.createImageData(w, h);
+  const dst = outImg.data;
+
+  const sample = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    return src[(wy * w + wx) * 4] / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = sample(x - 1, y - 1);
+      const t = sample(x, y - 1);
+      const tr = sample(x + 1, y - 1);
+      const l = sample(x - 1, y);
+      const r = sample(x + 1, y);
+      const bl = sample(x - 1, y + 1);
+      const b = sample(x, y + 1);
+      const br = sample(x + 1, y + 1);
+
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const nx = -dx;
+      const ny = -dy;
+      const nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+
+      const idx = (y * w + x) * 4;
+      dst[idx] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+      dst[idx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
 }
 
 function configureColorTexture(
@@ -449,14 +511,11 @@ function createSkylineFacadeCanvases(): {
 }
 
 /**
- * Large Executive KPI Wall Display Texture
+ * Large Executive KPI Wall Display Texture (supports subtle live animation ticks)
  */
-function createKpiWallCanvas(): HTMLCanvasElement {
-  const w = 512;
-  const h = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+function drawKpiWallCanvas(canvas: HTMLCanvasElement, elapsed = 0, hasActiveWork = false): void {
+  const w = canvas.width;
+  const h = canvas.height;
   const ctx = canvas.getContext('2d')!;
 
   const grad = ctx.createLinearGradient(0, 0, w, h);
@@ -465,16 +524,22 @@ function createKpiWallCanvas(): HTMLCanvasElement {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Header bar
+  // Header bar + live pulse indicator dot
   ctx.fillStyle = 'rgba(201,164,97,0.16)';
   ctx.fillRect(0, 0, w, 38);
   ctx.fillStyle = '#E8C47A';
   ctx.font = '700 16px "Plus Jakarta Sans", system-ui, sans-serif';
   ctx.fillText('ORBIT HQ · LIVE OPERATIONS TELEMETRY', 18, 24);
 
+  const pulse = 0.55 + 0.45 * Math.sin(elapsed * (hasActiveWork ? 5.0 : 2.2));
+  ctx.fillStyle = `rgba(52,211,153,${pulse.toFixed(2)})`;
+  ctx.beginPath();
+  ctx.arc(w - 22, 19, 5, 0, Math.PI * 2);
+  ctx.fill();
+
   // 3 KPI metric cards
   const metrics = [
-    { label: 'ACTIVE AGENTS', value: '104 ONLINE', accent: '#34D399' },
+    { label: 'ACTIVE AGENTS', value: hasActiveWork ? 'EXECUTING' : '104 ONLINE', accent: '#34D399' },
     { label: 'Q4 VELOCITY', value: '+38.4%', accent: '#60A5FA' },
     { label: 'SLA UPTIME', value: '99.98%', accent: '#E8C47A' },
   ];
@@ -498,7 +563,8 @@ function createKpiWallCanvas(): HTMLCanvasElement {
 
   const barCols = ['#5A84D6', '#48A39A', '#C9A461', '#7CA2F0', '#34D399'];
   for (let i = 0; i < 18; i++) {
-    const bh = 22 + ((i * 23 + 17) % 66);
+    const wave = Math.sin(elapsed * 1.4 + i * 0.55) * (hasActiveWork ? 10 : 4);
+    const bh = Math.max(14, Math.min(82, 22 + ((i * 23 + 17) % 62) + wave));
     ctx.fillStyle = barCols[i % barCols.length];
     ctx.fillRect(32 + i * 25, 224 - bh, 14, bh);
   }
@@ -508,25 +574,32 @@ function createKpiWallCanvas(): HTMLCanvasElement {
   ctx.beginPath();
   for (let i = 0; i < 18; i++) {
     const px = 39 + i * 25;
-    const py = 205 - ((i * 19 + 11) % 64);
+    const py = 205 - ((i * 19 + 11) % 64) - Math.cos(elapsed * 1.1 + i * 0.4) * 3;
     if (i === 0) ctx.moveTo(px, py);
     else ctx.lineTo(px, py);
   }
   ctx.stroke();
+}
 
+function createKpiWallCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 256;
+  drawKpiWallCanvas(canvas, 0, false);
   return canvas;
 }
 
 /**
- * Four distinct department-realistic live monitor displays:
+ * Draws or updates one of four department-realistic live monitor displays:
  * 0: Code IDE, 1: Analytics Dashboard, 2: Product/UX Design Canvas, 3: AI Orchestration Graph
  */
-function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
-  const w = 256;
-  const h = 144;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+function drawMonitorScreenVariant(
+  canvas: HTMLCanvasElement,
+  variant: 0 | 1 | 2 | 3,
+  elapsed = 0
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
   const ctx = canvas.getContext('2d')!;
 
   const bgGrad = ctx.createLinearGradient(0, 0, w, h);
@@ -546,38 +619,45 @@ function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
   ctx.fillRect(24, 6, 4, 4);
 
   if (variant === 0) {
-    // Code IDE (Engineering)
+    // Code IDE (Engineering) with scrolling active line highlight & blinking cursor
     ctx.fillStyle = '#0B1322';
     ctx.fillRect(0, 16, 52, h - 16);
+    const activeRow = Math.floor(elapsed * 1.4) % 10;
     for (let i = 0; i < 8; i++) {
-      ctx.fillStyle = i === 2 ? '#60A5FA' : 'rgba(148,163,184,0.35)';
+      ctx.fillStyle = i === activeRow % 8 ? '#60A5FA' : 'rgba(148,163,184,0.35)';
       ctx.fillRect(8, 24 + i * 13, 30 + (i % 3) * 5, 4);
     }
+    ctx.fillStyle = 'rgba(96,165,250,0.12)';
+    ctx.fillRect(54, 21 + activeRow * 11, w - 62, 9);
     const syntax = ['#60A5FA', '#34D399', '#FBBF24', '#C084FC', '#E2E8F0'];
     for (let row = 0; row < 10; row++) {
       const indent = (row % 3) * 12;
       let cx = 62 + indent;
       for (let tok = 0; tok < 4; tok++) {
         const tw = 16 + ((row * 7 + tok * 13) % 32);
-        if (cx + tw > w - 10) break;
+        if (cx + tw > w - 12) break;
         ctx.fillStyle = syntax[(row + tok) % syntax.length];
         ctx.fillRect(cx, 24 + row * 11, tw, 4);
         cx += tw + 6;
       }
+      if (row === activeRow && Math.floor(elapsed * 2.5) % 2 === 0) {
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillRect(Math.min(cx, w - 16), 22 + row * 11, 3, 8);
+      }
     }
   } else if (variant === 1) {
-    // Executive / Finance / Sales Analytics Dashboard
+    // Executive / Finance / Sales Analytics Dashboard with gently breathing chart bars
     for (let k = 0; k < 3; k++) {
       ctx.fillStyle = 'rgba(30,48,74,0.9)';
       ctx.fillRect(10 + k * 80, 22, 74, 28);
       ctx.fillStyle = k === 0 ? '#34D399' : k === 1 ? '#60A5FA' : '#F59E0B';
-      ctx.fillRect(16 + k * 80, 36, 44, 7);
+      ctx.fillRect(16 + k * 80, 36, 40 + Math.sin(elapsed + k) * 6, 7);
     }
     ctx.fillStyle = 'rgba(15,26,44,0.85)';
     ctx.fillRect(10, 56, 236, 78);
     const cols = ['#5A84D6', '#48A39A', '#C9A461', '#7CA2F0', '#34B37E'];
     for (let i = 0; i < 12; i++) {
-      const bh = 16 + ((i * 19 + 11) % 50);
+      const bh = Math.max(10, Math.min(62, 16 + ((i * 19 + 11) % 48) + Math.sin(elapsed * 1.5 + i * 0.6) * 6));
       ctx.fillStyle = cols[i % cols.length];
       ctx.fillRect(20 + i * 18, 126 - bh, 11, bh);
     }
@@ -592,7 +672,7 @@ function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
     }
     ctx.stroke();
   } else if (variant === 2) {
-    // Product & UX Design Canvas
+    // Product & UX Design Canvas with active selection bounding box
     ctx.fillStyle = '#141A29';
     ctx.fillRect(0, 16, w, h - 16);
     ctx.fillStyle = '#1E293B';
@@ -612,8 +692,12 @@ function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
     ctx.fillRect(142, 86, 54, 14);
     ctx.fillStyle = '#64748B';
     ctx.fillRect(142, 108, 76, 8);
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 1.5;
+    const focusLeft = Math.floor(elapsed * 0.6) % 2 === 0;
+    ctx.strokeRect(focusLeft ? 28 : 140, focusLeft ? 32 : 34, focusLeft ? 82 : 86, focusLeft ? 30 : 46);
   } else {
-    // AI Research / Orchestration Node Graph
+    // AI Research / Orchestration Node Graph with traveling signal packet
     const nodes: Array<[number, number, string]> = [
       [48, 78, '#C9A461'],
       [112, 46, '#38BDF8'],
@@ -636,6 +720,16 @@ function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
       ctx.lineTo(nodes[b][0], nodes[b][1]);
       ctx.stroke();
     }
+    const edgeIdx = Math.floor(elapsed * 1.6) % edges.length;
+    const t = (elapsed * 1.6) % 1;
+    const [ea, eb] = edges[edgeIdx];
+    const px = nodes[ea][0] + (nodes[eb][0] - nodes[ea][0]) * t;
+    const py = nodes[ea][1] + (nodes[eb][1] - nodes[ea][1]) * t;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.beginPath();
+    ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
     for (const [nx, ny, col] of nodes) {
       ctx.fillStyle = col;
       ctx.beginPath();
@@ -647,7 +741,29 @@ function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
       ctx.fill();
     }
   }
+}
 
+function createMonitorScreenVariant(variant: 0 | 1 | 2 | 3): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 144;
+  drawMonitorScreenVariant(canvas, variant, 0);
+  return canvas;
+}
+
+function createDustParticleCanvas(): HTMLCanvasElement {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const half = size / 2;
+  const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+  grad.addColorStop(0, 'rgba(255, 246, 224, 0.95)');
+  grad.addColorStop(0.35, 'rgba(255, 232, 188, 0.45)');
+  grad.addColorStop(1, 'rgba(255, 232, 188, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
   return canvas;
 }
 
@@ -769,83 +885,149 @@ export function createOfficeTexturePack(maxAnisotropy: number): OfficeTexturePac
   const terrazzo = createTerrazzoFloorCanvases();
   const slateFloorMap = configureColorTexture(terrazzo.albedo, maxAnisotropy, 14, 11);
   const slateFloorBumpMap = configureDataTexture(terrazzo.bump, maxAnisotropy, 14, 11);
+  const slateFloorNormalMap = configureDataTexture(
+    createNormalCanvasFromHeight(terrazzo.bump, 2.2),
+    maxAnisotropy,
+    14,
+    11
+  );
   const slateFloorRoughnessMap = configureDataTexture(terrazzo.roughness, maxAnisotropy, 14, 11);
 
   const walnut = createWalnutFloorCanvases();
   const walnutFloorMap = configureColorTexture(walnut.albedo, maxAnisotropy, 4, 4);
   const walnutFloorBumpMap = configureDataTexture(walnut.bump, maxAnisotropy, 4, 4);
+  const walnutFloorNormalMap = configureDataTexture(
+    createNormalCanvasFromHeight(walnut.bump, 2.4),
+    maxAnisotropy,
+    4,
+    4
+  );
   const walnutFloorRoughnessMap = configureDataTexture(walnut.roughness, maxAnisotropy, 4, 4);
 
   const carpet = createCarpetTileCanvases();
   const carpetTileMap = configureColorTexture(carpet.albedo, maxAnisotropy, 6, 5);
   const carpetTileBumpMap = configureDataTexture(carpet.bump, maxAnisotropy, 6, 5);
+  const carpetTileNormalMap = configureDataTexture(
+    createNormalCanvasFromHeight(carpet.bump, 1.9),
+    maxAnisotropy,
+    6,
+    5
+  );
 
   const oak = createOakDeskCanvases();
   const oakDeskMap = configureColorTexture(oak.albedo, maxAnisotropy, 1, 1);
   const oakDeskBumpMap = configureDataTexture(oak.bump, maxAnisotropy, 1, 1);
+  const oakDeskNormalMap = configureDataTexture(
+    createNormalCanvasFromHeight(oak.bump, 1.6),
+    maxAnisotropy,
+    1,
+    1
+  );
 
   const moss = createMossWallCanvases();
   const mossWallMap = configureColorTexture(moss.albedo, maxAnisotropy, 3, 1);
   const mossWallBumpMap = configureDataTexture(moss.bump, maxAnisotropy, 3, 1);
+  const mossWallNormalMap = configureDataTexture(
+    createNormalCanvasFromHeight(moss.bump, 3.0),
+    maxAnisotropy,
+    3,
+    1
+  );
 
   const skyline = createSkylineFacadeCanvases();
   const skylineFacadeMap = configureColorTexture(skyline.albedo, maxAnisotropy, 1, 2);
   const skylineEmissiveMap = configureColorTexture(skyline.emissive, maxAnisotropy, 1, 2);
 
-  const kpiWallMap = configureColorTexture(createKpiWallCanvas(), maxAnisotropy, 1, 1);
+  const kpiCanvas = createKpiWallCanvas();
+  const kpiWallMap = configureColorTexture(kpiCanvas, maxAnisotropy, 1, 1);
   const whiteboardMap = configureColorTexture(createWhiteboardCanvas(), maxAnisotropy, 1, 1);
 
-  const monitorScreens: THREE.CanvasTexture[] = [
-    configureColorTexture(createMonitorScreenVariant(0), maxAnisotropy, 1, 1),
-    configureColorTexture(createMonitorScreenVariant(1), maxAnisotropy, 1, 1),
-    configureColorTexture(createMonitorScreenVariant(2), maxAnisotropy, 1, 1),
-    configureColorTexture(createMonitorScreenVariant(3), maxAnisotropy, 1, 1),
+  const monitorCanvases = [
+    createMonitorScreenVariant(0),
+    createMonitorScreenVariant(1),
+    createMonitorScreenVariant(2),
+    createMonitorScreenVariant(3),
   ];
+  const monitorScreens: THREE.CanvasTexture[] = monitorCanvases.map((c) =>
+    configureColorTexture(c, maxAnisotropy, 1, 1)
+  );
 
   const contactShadowMap = new THREE.CanvasTexture(createContactShadowCanvas());
   contactShadowMap.needsUpdate = true;
 
+  const dustParticleMap = new THREE.CanvasTexture(createDustParticleCanvas());
+  dustParticleMap.needsUpdate = true;
+
   const signTextures = new Map<string, THREE.CanvasTexture>();
+  let lastScreenStep = -1;
+
+  const updateAnimatedScreens = (elapsed: number, hasActiveWork: boolean) => {
+    const step = Math.floor(elapsed / 0.35);
+    if (step === lastScreenStep) return;
+    lastScreenStep = step;
+
+    const slot = step % 5;
+    if (slot < 4) {
+      drawMonitorScreenVariant(monitorCanvases[slot], slot as 0 | 1 | 2 | 3, elapsed);
+      monitorScreens[slot].needsUpdate = true;
+    } else {
+      drawKpiWallCanvas(kpiCanvas, elapsed, hasActiveWork);
+      kpiWallMap.needsUpdate = true;
+    }
+  };
 
   return {
     slateFloorMap,
     slateFloorBumpMap,
+    slateFloorNormalMap,
     slateFloorRoughnessMap,
     walnutFloorMap,
     walnutFloorBumpMap,
+    walnutFloorNormalMap,
     walnutFloorRoughnessMap,
     carpetTileMap,
     carpetTileBumpMap,
+    carpetTileNormalMap,
     oakDeskMap,
     oakDeskBumpMap,
+    oakDeskNormalMap,
     mossWallMap,
     mossWallBumpMap,
+    mossWallNormalMap,
     skylineFacadeMap,
     skylineEmissiveMap,
     kpiWallMap,
     monitorScreens,
     whiteboardMap,
     contactShadowMap,
+    dustParticleMap,
     signTextures,
+    updateAnimatedScreens,
     dispose: () => {
       slateFloorMap.dispose();
       slateFloorBumpMap.dispose();
+      slateFloorNormalMap.dispose();
       slateFloorRoughnessMap.dispose();
       walnutFloorMap.dispose();
       walnutFloorBumpMap.dispose();
+      walnutFloorNormalMap.dispose();
       walnutFloorRoughnessMap.dispose();
       carpetTileMap.dispose();
       carpetTileBumpMap.dispose();
+      carpetTileNormalMap.dispose();
       oakDeskMap.dispose();
       oakDeskBumpMap.dispose();
+      oakDeskNormalMap.dispose();
       mossWallMap.dispose();
       mossWallBumpMap.dispose();
+      mossWallNormalMap.dispose();
       skylineFacadeMap.dispose();
       skylineEmissiveMap.dispose();
       kpiWallMap.dispose();
       whiteboardMap.dispose();
       monitorScreens.forEach((t) => t.dispose());
       contactShadowMap.dispose();
+      dustParticleMap.dispose();
       for (const tex of signTextures.values()) {
         tex.dispose();
       }

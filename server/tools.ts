@@ -5,11 +5,21 @@ import type {
   DepartmentId,
   DirectiveRecord,
   EmployeeRecord,
+  KnowledgeArtifact,
   MeetingSession,
   ToolExecutionRecord,
   UsageLedgerEntry,
 } from '../src/shared/types.ts';
-import { PROVIDER_CATALOG } from './providers.ts';
+import {
+  type AgentToolDef,
+  assertSafePublicUrl,
+  fetchWithoutRedirects,
+  PROVIDER_CATALOG,
+} from './providers.ts';
+import {
+  searchKnowledgeSemantic,
+  searchOrgMemoriesSemantic,
+} from './rag.ts';
 
 export interface ToolContext {
   directiveId: string;
@@ -20,6 +30,18 @@ export interface ToolContext {
   approvals: ApprovalItem[];
   directives?: DirectiveRecord[];
   meetings?: MeetingSession[];
+  knowledgeArtifacts?: KnowledgeArtifact[];
+  onSaveArtifact?: (input: {
+    title: string;
+    content: string;
+    departmentId: DepartmentId | 'all';
+    tags: string[];
+    createdBy: string;
+  }) => KnowledgeArtifact;
+  onConsultColleague?: (input: {
+    targetQuery: string;
+    question: string;
+  }) => Promise<string>;
 }
 
 export interface ToolExecutionOutcome {
@@ -27,8 +49,138 @@ export interface ToolExecutionOutcome {
   outputText: string;
 }
 
+export const AGENT_TOOL_DECLARATIONS: AgentToolDef[] = [
+  {
+    name: 'inspect_department_roster',
+    description: 'Inspect AI staff headcount, active status, and lead for a department.',
+    parameters: {
+      type: 'object',
+      properties: {
+        departmentId: {
+          type: 'string',
+          description: 'Department ID (exec, eng, product, ai, growth, sales, finance, ops).',
+        },
+      },
+    },
+  },
+  {
+    name: 'query_api_spend_ledger',
+    description: 'Query live LLM API token usage, USD cost, and average latency across HQ or one department.',
+    parameters: {
+      type: 'object',
+      properties: {
+        departmentId: { type: 'string', description: 'Optional department ID filter.' },
+      },
+    },
+  },
+  {
+    name: 'search_org_memories',
+    description: 'Search episodic memories recorded by AI employees from prior tasks and meetings.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search keyword or topic.' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'search_knowledge_vault',
+    description: 'Search pinned company specs, brand guidelines, architecture docs, and saved artifacts in the Knowledge Vault.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Topic or keyword to search in company knowledge.' },
+      },
+    },
+  },
+  {
+    name: 'save_knowledge_artifact',
+    description: 'Save an important specification, guideline, or reusable brief into the shared Company Knowledge Vault.',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Short artifact title.' },
+        content: { type: 'string', description: 'Structured content to store.' },
+      },
+      required: ['title', 'content'],
+    },
+  },
+  {
+    name: 'check_open_approvals',
+    description: 'Check pending, approved, and rejected human-in-the-loop governance approvals.',
+    parameters: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'compute_budget_projection',
+    description: 'Project 30-day token consumption and USD spend for a target directives/day volume.',
+    parameters: {
+      type: 'object',
+      properties: {
+        directivesPerDay: { type: 'number', description: 'Expected directives per day (1-500).' },
+      },
+    },
+  },
+  {
+    name: 'web_fetch_public',
+    description: 'Fetch and extract readable text from a public HTTPS documentation or reference URL.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Public https:// URL to read.' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'consult_colleague',
+    description: 'Consult another department lead or specialist across ORBIT HQ for peer domain expertise.',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetQuery: {
+          type: 'string',
+          description: 'Department ID (eng, product, ai, growth, sales, finance, ops, exec) or colleague name.',
+        },
+        question: {
+          type: 'string',
+          description: 'Specific question or consultation request for the colleague.',
+        },
+      },
+      required: ['targetQuery', 'question'],
+    },
+  },
+];
+
 function makeToolId(): string {
   return `tl_${crypto.randomBytes(5).toString('hex')}`;
+}
+
+function makeToolOutcome(
+  ctx: ToolContext,
+  toolName: string,
+  argsSummary: string,
+  outputText: string,
+  started: number
+): ToolExecutionOutcome {
+  return {
+    record: {
+      id: makeToolId(),
+      directiveId: ctx.directiveId,
+      employeeId: ctx.employee.id,
+      employeeName: ctx.employee.name,
+      departmentId: ctx.employee.departmentId,
+      toolName,
+      argsSummary,
+      resultSummary: outputText.slice(0, 320),
+      durationMs: Math.max(1, Date.now() - started),
+      createdAt: new Date().toISOString(),
+    },
+    outputText,
+  };
 }
 
 export function runAgentTool(
@@ -71,21 +223,14 @@ export function runAgentTool(
     }
 
     case 'search_org_memories': {
-      const q = String(args.query ?? '').toLowerCase().trim();
+      const q = String(args.query ?? '').trim();
       argsSummary = `query="${q.slice(0, 48)}"`;
-      const matches: string[] = [];
-      for (const emp of ctx.employees) {
-        for (const mem of emp.memory) {
-          if (!q || mem.summary.toLowerCase().includes(q) || emp.departmentId === ctx.employee.departmentId) {
-            matches.push(`[${emp.name}] ${mem.summary.slice(0, 140)}`);
-          }
-          if (matches.length >= 5) break;
-        }
-        if (matches.length >= 5) break;
-      }
+      const ranked = searchOrgMemoriesSemantic(q, ctx.employees, ctx.employee.departmentId, 5);
       outputText =
-        matches.length > 0
-          ? `Found ${matches.length} episodic memory records:\n${matches.join('\n')}`
+        ranked.length > 0
+          ? `Found ${ranked.length} semantically relevant memory records:\n${ranked
+              .map((r) => `[${r.sourceLabel} · score ${r.score}] ${r.content.slice(0, 160)}`)
+              .join('\n')}`
           : 'No prior episodic memory records match this topic yet.';
       break;
     }
@@ -140,39 +285,131 @@ export function runAgentTool(
       argsSummary = topicHint ? `roleTool=${toolName}, topic="${topicHint}"` : `roleTool=${toolName}`;
 
       const parts = [
-        `Role Tool [${toolName}] executed by ${ctx.employee.name} (${ctx.employee.role}) in ${dept?.name ?? ctx.employee.departmentId}.`,
+        `INTERNAL TELEMETRY ONLY (no external GitHub/Figma/CRM/analytics API connected unless provided via Knowledge Vault or web_fetch_public). Lens "${toolName}" checked by ${ctx.employee.name} (${ctx.employee.role}) for ${dept?.name ?? ctx.employee.departmentId}:`,
         `Dept Capacity: ${deptPeers.length} staff (${activePeers} active), Lead: ${mgr?.name ?? 'Aria Vance'}.`,
         `Dept Usage: ${deptSpendRows.length} runs, ${deptTokens.toLocaleString()} tokens ($${deptCost.toFixed(4)}).`,
         `Governance: ${pendingApprovals} pending approval(s).`,
+        `Knowledge Docs Available: ${(ctx.knowledgeArtifacts ?? []).filter((k) => k.departmentId === 'all' || k.departmentId === ctx.employee.departmentId).length}.`,
       ];
       if (recentDirs.length > 0) {
         parts.push(
-          `Recent Dept Directives: ${recentDirs.map((d) => `"${d.title}" [${d.status}]`).join('; ')}.`
+          `Recent Dept Directives (${recentDirs.length}): ${recentDirs.map((d) => `"${d.title}" [${d.status}]`).join('; ')}.`
         );
+      } else {
+        parts.push('Recent Dept Directives: NONE (0 directives executed for this department yet).');
       }
       if (recentWork) {
         parts.push(`Prior Completed Work by ${ctx.employee.name}: ${recentWork}.`);
+      } else {
+        parts.push(`Prior Completed Work by ${ctx.employee.name}: NONE (0 tasks assigned yet).`);
       }
       outputText = parts.join(' ');
       break;
     }
   }
 
-  const durationMs = Math.max(1, Date.now() - started);
-  const record: ToolExecutionRecord = {
-    id: makeToolId(),
-    directiveId: ctx.directiveId,
-    employeeId: ctx.employee.id,
-    employeeName: ctx.employee.name,
-    departmentId: ctx.employee.departmentId,
-    toolName,
-    argsSummary,
-    resultSummary: outputText.slice(0, 320),
-    durationMs,
-    createdAt: new Date().toISOString(),
-  };
+  return makeToolOutcome(ctx, toolName, argsSummary, outputText, started);
+}
 
-  return { record, outputText };
+export async function runAgentToolAsync(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext
+): Promise<ToolExecutionOutcome> {
+  const started = Date.now();
+
+  if (toolName === 'search_knowledge_vault') {
+    const q = String(args.query ?? '').trim();
+    const argsSummary = `query="${q.slice(0, 48)}"`;
+    const artifacts = ctx.knowledgeArtifacts ?? [];
+    const ranked = searchKnowledgeSemantic(q, artifacts, ctx.employee.departmentId, 4);
+    const outputText =
+      ranked.length > 0
+        ? ranked
+            .map((k) => `[${k.title}] (${k.sourceLabel} · score ${k.score}): ${k.content.slice(0, 420)}`)
+            .join('\n\n')
+        : 'No matching entries in Company Knowledge Vault.';
+    return makeToolOutcome(ctx, toolName, argsSummary, outputText, started);
+  }
+
+  if (toolName === 'save_knowledge_artifact') {
+    const title = String(args.title ?? '').trim().slice(0, 120);
+    const content = String(args.content ?? '').trim().slice(0, 6000);
+    const argsSummary = `title="${title.slice(0, 48)}"`;
+    let outputText = 'Knowledge Vault write is not available in this context.';
+    if (title && content && ctx.onSaveArtifact) {
+      const saved = ctx.onSaveArtifact({
+        title,
+        content,
+        departmentId: ctx.employee.departmentId,
+        tags: [ctx.employee.departmentId, 'agent-generated'],
+        createdBy: ctx.employee.name,
+      });
+      outputText = `Saved artifact "${saved.title}" (${saved.id}) to Company Knowledge Vault.`;
+    }
+    return makeToolOutcome(ctx, toolName, argsSummary, outputText, started);
+  }
+
+  if (toolName === 'consult_colleague') {
+    const targetQuery = String(args.targetQuery ?? '').trim().slice(0, 80);
+    const question = String(args.question ?? '').trim().slice(0, 600);
+    const argsSummary = `target="${targetQuery}"`;
+    let outputText = 'Cross-department colleague consultation is unavailable right now.';
+    if (targetQuery && question && ctx.onConsultColleague) {
+      outputText = await ctx.onConsultColleague({ targetQuery, question });
+    }
+    return makeToolOutcome(ctx, toolName, argsSummary, outputText, started);
+  }
+
+  if (toolName === 'web_fetch_public') {
+    const rawUrl = String(args.url ?? '').trim();
+    const argsSummary = `url="${rawUrl.slice(0, 64)}"`;
+    let outputText = '';
+    try {
+      const safeUrl = await assertSafePublicUrl(rawUrl);
+      const res = await fetchWithoutRedirects(safeUrl.toString(), {
+        method: 'GET',
+        headers: { 'User-Agent': 'orbit-hq-agent-reader/1.0', Accept: 'text/plain,text/html,application/json' },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) {
+        outputText = `Public URL returned HTTP ${res.status}.`;
+      } else {
+        const rawBody = await res.text();
+        const cleaned = rawBody
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 2600);
+        outputText = cleaned || 'URL returned empty body.';
+      }
+    } catch (err: unknown) {
+      outputText = `Blocked or unreachable URL: ${err instanceof Error ? err.message : 'Fetch error'}`;
+    }
+    return makeToolOutcome(ctx, toolName, argsSummary, outputText, started);
+  }
+
+  return runAgentTool(toolName, args, ctx);
+}
+
+export async function dispatchWebhookNotification(
+  webhookUrl: string,
+  payload: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    const safeUrl = await assertSafePublicUrl(webhookUrl);
+    const res = await fetchWithoutRedirects(safeUrl.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'orbit-hq-webhook/1.0' },
+      signal: AbortSignal.timeout(8_000),
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export function selectContextToolForDepartment(

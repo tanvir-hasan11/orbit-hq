@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   query,
@@ -25,30 +26,47 @@ function sanitizeId(raw: string): string {
   return clean.length > 0 ? clean : 'rec_default';
 }
 
+const knownCreatedDirectives = new Set<string>();
+const knownCreatedWorkflows = new Set<string>();
+const knownCreatedApprovals = new Set<string>();
+
 export async function persistDirectiveToFirestore(directive: DirectiveRecord): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
   const docId = sanitizeId(directive.id);
   const path = `directives/${docId}`;
+  const docRef = doc(db, 'directives', docId);
   try {
-    await setDoc(doc(db, 'directives', docId), {
-      ownerId: user.uid,
-      title: (directive.title || 'Executive Directive').slice(0, 200),
-      prompt: (directive.prompt || 'Executive directive').slice(0, 4000),
-      status: directive.status,
-      provider: (directive.provider || 'gemini').slice(0, 40),
-      model: (directive.model || 'gemini-4-hydrogen').slice(0, 80),
-      ceoSummary: (directive.finalSynthesis || directive.ceoBrief || '').slice(0, 12000),
-      departmentsInvolved: directive.departmentsInvolved.slice(0, 8),
-      totalTokens: Math.max(0, Math.min(10_000_000, Math.round(directive.totalTokens))),
-      estimatedCostUsd: Math.max(0, Math.min(10_000, Number(directive.estimatedCostUsd.toFixed(6)))),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    try {
-      await updateDoc(doc(db, 'directives', docId), {
+    let exists = knownCreatedDirectives.has(docId);
+    if (!exists) {
+      try {
+        const snap = await getDoc(docRef);
+        exists = snap.exists();
+        if (exists) knownCreatedDirectives.add(docId);
+      } catch {
+        exists = false;
+      }
+    }
+
+    if (!exists) {
+      await setDoc(docRef, {
+        ownerId: user.uid,
+        title: (directive.title || 'Executive Directive').slice(0, 200),
+        prompt: (directive.prompt || 'Executive directive').slice(0, 4000),
+        status: directive.status,
+        provider: (directive.provider || 'gemini').slice(0, 40),
+        model: (directive.model || 'gemini-4-hydrogen').slice(0, 80),
+        ceoSummary: (directive.finalSynthesis || directive.ceoBrief || '').slice(0, 12000),
+        departmentsInvolved: directive.departmentsInvolved.slice(0, 8),
+        totalTokens: Math.max(0, Math.min(10_000_000, Math.round(directive.totalTokens))),
+        estimatedCostUsd: Math.max(0, Math.min(10_000, Number(directive.estimatedCostUsd.toFixed(6)))),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      knownCreatedDirectives.add(docId);
+    } else {
+      await updateDoc(docRef, {
         status: directive.status,
         ceoSummary: (directive.finalSynthesis || directive.ceoBrief || '').slice(0, 12000),
         departmentsInvolved: directive.departmentsInvolved.slice(0, 8),
@@ -56,9 +74,9 @@ export async function persistDirectiveToFirestore(directive: DirectiveRecord): P
         estimatedCostUsd: Math.max(0, Math.min(10_000, Number(directive.estimatedCostUsd.toFixed(6)))),
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      handleFirestoreError(err, OperationType.WRITE, path);
     }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 
@@ -108,15 +126,43 @@ export async function persistMemoryToFirestore(memory: AgentMemoryEntry): Promis
   }
 }
 
+export async function deleteMemoryFromFirestore(memoryId: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) return;
+  const docId = sanitizeId(memoryId);
+  const path = `agentMemories/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'agentMemories', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 export async function persistApprovalToFirestore(approval: ApprovalItem): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
   const docId = sanitizeId(approval.id);
   const path = `approvals/${docId}`;
+  const docRef = doc(db, 'approvals', docId);
   try {
-    if (approval.status === 'pending') {
-      await setDoc(doc(db, 'approvals', docId), {
+    let exists = knownCreatedApprovals.has(docId);
+    if (!exists) {
+      try {
+        const snap = await getDoc(docRef);
+        exists = snap.exists();
+        if (exists) knownCreatedApprovals.add(docId);
+      } catch {
+        exists = false;
+      }
+    }
+
+    if (!exists) {
+      if (approval.status !== 'pending') {
+        // Cannot create a non-pending approval under Firestore rules (requires pending on create)
+        return;
+      }
+      await setDoc(docRef, {
         ownerId: user.uid,
         directiveId: sanitizeId(approval.directiveId),
         requestedByEmployeeId: sanitizeId(approval.requestedByEmployeeId).slice(0, 64),
@@ -128,8 +174,9 @@ export async function persistApprovalToFirestore(approval: ApprovalItem): Promis
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    } else {
-      await updateDoc(doc(db, 'approvals', docId), {
+      knownCreatedApprovals.add(docId);
+    } else if (approval.status !== 'pending') {
+      await updateDoc(docRef, {
         status: approval.status,
         decisionNote: (approval.decisionNote || '').slice(0, 1000),
         updatedAt: serverTimestamp(),
@@ -146,30 +193,43 @@ export async function persistWorkflowToFirestore(workflow: ScheduledWorkflow): P
 
   const docId = sanitizeId(workflow.id);
   const path = `scheduledWorkflows/${docId}`;
+  const docRef = doc(db, 'scheduledWorkflows', docId);
   try {
-    await setDoc(doc(db, 'scheduledWorkflows', docId), {
-      ownerId: user.uid,
-      name: workflow.name.slice(0, 140),
-      prompt: workflow.prompt.slice(0, 4000),
-      cadence: workflow.cadence,
-      provider: workflow.provider.slice(0, 40),
-      model: workflow.model.slice(0, 80),
-      requireApprovalGate: workflow.requireApprovalGate,
-      enabled: workflow.enabled,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    try {
-      await updateDoc(doc(db, 'scheduledWorkflows', docId), {
+    let exists = knownCreatedWorkflows.has(docId);
+    if (!exists) {
+      try {
+        const snap = await getDoc(docRef);
+        exists = snap.exists();
+        if (exists) knownCreatedWorkflows.add(docId);
+      } catch {
+        exists = false;
+      }
+    }
+
+    if (!exists) {
+      await setDoc(docRef, {
+        ownerId: user.uid,
+        name: workflow.name.slice(0, 140),
+        prompt: workflow.prompt.slice(0, 4000),
+        cadence: workflow.cadence,
+        provider: workflow.provider.slice(0, 40),
+        model: workflow.model.slice(0, 80),
+        requireApprovalGate: workflow.requireApprovalGate,
+        enabled: workflow.enabled,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      knownCreatedWorkflows.add(docId);
+    } else {
+      await updateDoc(docRef, {
         enabled: workflow.enabled,
         cadence: workflow.cadence,
         requireApprovalGate: workflow.requireApprovalGate,
         updatedAt: serverTimestamp(),
       });
-    } catch {
-      handleFirestoreError(err, OperationType.WRITE, path);
     }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 

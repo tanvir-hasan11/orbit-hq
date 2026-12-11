@@ -9,15 +9,23 @@ import {
   Clock,
   Command,
   Copy,
+  Download,
   FileText,
+  GitBranch,
   Loader2,
+  Printer,
+  RotateCcw,
   Send,
   Sparkles,
+  Square,
   Users,
 } from 'lucide-react';
+import { downloadMarkdownFile } from '../lib/exportUtils.ts';
 import { ModelPickerField } from './ModelPickerField.tsx';
+import { RichOutputRenderer } from './RichOutputRenderer.tsx';
 import type {
   DirectiveRecord,
+  DirectiveScope,
   EmployeeRecord,
   ModelProviderId,
   ProviderCapability,
@@ -35,7 +43,10 @@ interface CeoCommandDrawerProps {
     provider: ModelProviderId;
     model: string;
     requireApprovalGate: boolean;
+    scope?: DirectiveScope;
   }) => Promise<unknown>;
+  onCancelDirective?: (directiveId: string) => Promise<void>;
+  onRetryDirective?: (directiveId: string) => Promise<unknown>;
   onSelectEmployee: (employeeId: string) => void;
   onOpenApprovals: () => void;
 }
@@ -66,10 +77,13 @@ export function CeoCommandDrawer({
   defaultModel,
   pendingApprovalsCount,
   onIssueDirective,
+  onCancelDirective,
+  onRetryDirective,
   onSelectEmployee,
   onOpenApprovals,
 }: CeoCommandDrawerProps) {
   const [prompt, setPrompt] = useState('');
+  const [scope, setScope] = useState<DirectiveScope>('auto');
   const [provider, setProvider] = useState<ModelProviderId>(defaultProvider);
   const [model, setModel] = useState(defaultModel);
   const [requireApprovalGate, setRequireApprovalGate] = useState(false);
@@ -78,6 +92,7 @@ export function CeoCommandDrawer({
   const [selectedDirectiveId, setSelectedDirectiveId] = useState<string | null>(null);
   const [expandedSubtaskId, setExpandedSubtaskId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [actionBusyId, setActionBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     setProvider(defaultProvider);
@@ -112,13 +127,39 @@ export function CeoCommandDrawer({
     }
   };
 
+  const handleExportDirectiveMarkdown = (dir: DirectiveRecord) => {
+    const subtasksMd = dir.subtasks
+      .map((s) => {
+        const assignee = employeeMap.get(s.assigneeId)?.name ?? s.assigneeId;
+        return `### ${s.title} (${s.departmentId.toUpperCase()} · ${assignee})\n\n${s.deliverable || s.brief}`;
+      })
+      .join('\n\n---\n\n');
+    const md = [
+      `# ORBIT HQ Executive Directive Report`,
+      `**Title:** ${dir.title}`,
+      `**Status:** ${dir.status.toUpperCase()}`,
+      `**Engine:** ${dir.provider} / ${dir.model}`,
+      `**Usage:** ${dir.totalTokens.toLocaleString()} tokens · $${dir.estimatedCostUsd.toFixed(4)}`,
+      `**Created:** ${new Date(dir.createdAt).toLocaleString()}`,
+      '',
+      `## Original Prompt`,
+      dir.prompt,
+      dir.ceoBrief ? `\n## CEO Strategic Plan\n${dir.ceoBrief}` : '',
+      dir.finalSynthesis ? `\n## Final CEO Executive Output\n${dir.finalSynthesis}` : '',
+      subtasksMd ? `\n## Department Deliverables\n\n${subtasksMd}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+    downloadMarkdownFile(`orbit-directive-${dir.title}`, md);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = prompt.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
-      await onIssueDirective({ prompt: trimmed, provider, model, requireApprovalGate });
+      await onIssueDirective({ prompt: trimmed, provider, model, requireApprovalGate, scope });
       setPrompt('');
       setSelectedDirectiveId(null);
       setComposerOpen(false);
@@ -224,6 +265,31 @@ export function CeoCommandDrawer({
               placeholder="Describe a company goal (e.g., 'Launch our mobile app in 30 days with pricing, engineering & marketing plans')..."
               className="w-full bg-[#090B10] border border-white/[0.1] rounded-xl p-3 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#C9A461]/70 resize-none leading-relaxed"
             />
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setScope('auto')}
+                className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                  scope === 'auto'
+                    ? 'bg-[#1D2330] border-[#C9A461]/60 text-white'
+                    : 'bg-[#090B10] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Smart Team (2–4 Depts)
+              </button>
+              <button
+                type="button"
+                onClick={() => setScope('all')}
+                className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                  scope === 'all'
+                    ? 'bg-[#1D2330] border-[#C9A461]/60 text-white'
+                    : 'bg-[#090B10] border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                All 7 Departments
+              </button>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <select
@@ -400,40 +466,150 @@ export function CeoCommandDrawer({
                   {activeDirective.ceoBrief}
                 </p>
               )}
+
+              {/* Execution Controls (Cancel / Retry) */}
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+                {onCancelDirective &&
+                  (activeDirective.status === 'running' ||
+                    activeDirective.status === 'awaiting_approval') && (
+                    <button
+                      type="button"
+                      disabled={actionBusyId === activeDirective.id}
+                      onClick={async () => {
+                        setActionBusyId(activeDirective.id);
+                        try {
+                          await onCancelDirective(activeDirective.id);
+                        } finally {
+                          setActionBusyId(null);
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-medium text-rose-200 inline-flex items-center gap-1.5"
+                    >
+                      <Square className="w-3 h-3" />
+                      <span>Cancel Run</span>
+                    </button>
+                  )}
+
+                {onRetryDirective &&
+                  (activeDirective.status === 'failed' || activeDirective.status === 'rejected') && (
+                    <button
+                      type="button"
+                      disabled={actionBusyId === activeDirective.id}
+                      onClick={async () => {
+                        setActionBusyId(activeDirective.id);
+                        try {
+                          await onRetryDirective(activeDirective.id);
+                          setSelectedDirectiveId(null);
+                        } finally {
+                          setActionBusyId(null);
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#C9A461]/15 hover:bg-[#C9A461]/25 border border-[#C9A461]/40 text-[11px] font-medium text-[#F2D399] inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Retry Directive</span>
+                    </button>
+                  )}
+
+                <button
+                  type="button"
+                  onClick={() => handleExportDirectiveMarkdown(activeDirective)}
+                  className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 inline-flex items-center gap-1.5 ml-auto"
+                >
+                  <Download className="w-3 h-3 text-[#C9A461]" />
+                  <span>Export .md</span>
+                </button>
+              </div>
             </div>
+
+            {/* Visual Execution Graph / Timeline */}
+            {activeDirective.subtasks.length > 0 && (
+              <div className="p-3 rounded-xl bg-[#0A0C10] border border-white/[0.07] space-y-2">
+                <p className="text-[11px] font-semibold text-zinc-300 flex items-center gap-1.5">
+                  <GitBranch className="w-3.5 h-3.5 text-[#C9A461]" />
+                  <span>Execution Flow ({completedCount}/{totalCount} nodes)</span>
+                </p>
+                <div className="space-y-1.5 pl-2 border-l border-[#C9A461]/30">
+                  {activeDirective.subtasks.map((sub) => {
+                    const who = employeeMap.get(sub.assigneeId)?.name ?? sub.assigneeId;
+                    return (
+                      <div key={sub.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              sub.status === 'completed'
+                                ? 'bg-emerald-400'
+                                : sub.status === 'in_progress'
+                                  ? 'bg-[#6B93E8] animate-pulse'
+                                  : sub.status === 'failed'
+                                    ? 'bg-rose-400'
+                                    : 'bg-zinc-600'
+                            }`}
+                          />
+                          <span className="text-zinc-300 truncate">
+                            {sub.departmentId.toUpperCase()} · {who}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                          {sub.status}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* PROMINENT FINAL EXECUTIVE OUTPUT (Placed RIGHT AT TOP when completed!) */}
             {activeDirective.finalSynthesis && (
               <div className="rounded-xl bg-[#0D1614] border border-emerald-500/40 overflow-hidden">
-                <div className="px-3.5 py-2.5 bg-emerald-500/12 border-b border-emerald-500/20 flex items-center justify-between gap-2">
+                <div className="px-3.5 py-2.5 bg-emerald-500/12 border-b border-emerald-500/20 flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 min-w-0">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                     <span className="text-xs font-semibold text-emerald-200 truncate">
                       Final CEO Executive Output
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopy(activeDirective.id, activeDirective.finalSynthesis)
-                    }
-                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-emerald-100 inline-flex items-center gap-1 shrink-0"
-                  >
-                    {copiedId === activeDirective.id ? (
-                      <>
-                        <Check className="w-3 h-3 text-emerald-300" />
-                        <span>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        <span>Copy Report</span>
-                      </>
-                    )}
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleExportDirectiveMarkdown(activeDirective)}
+                      className="min-h-[32px] px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-emerald-100 inline-flex items-center gap-1"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>.md</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.print()}
+                      className="min-h-[32px] px-2 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-emerald-100 inline-flex items-center gap-1"
+                    >
+                      <Printer className="w-3 h-3" />
+                      <span>Print</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(activeDirective.id, activeDirective.finalSynthesis)
+                      }
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-[11px] text-emerald-100 inline-flex items-center gap-1"
+                    >
+                      {copiedId === activeDirective.id ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-300" />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy Report</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
-                <div className="p-3.5 text-xs text-zinc-100 whitespace-pre-wrap leading-relaxed">
-                  {activeDirective.finalSynthesis}
+                <div className="p-3.5">
+                  <RichOutputRenderer text={activeDirective.finalSynthesis} />
                 </div>
               </div>
             )}
@@ -475,6 +651,7 @@ export function CeoCommandDrawer({
                             </p>
                             <p className="text-[11px] text-zinc-400 truncate mt-0.5">
                               {assignee?.name ?? sub.assigneeId} · {sub.departmentId.toUpperCase()}
+                              {sub.qaVerified ? ' · Verified ✓' : ''}
                             </p>
                           </button>
 
@@ -505,9 +682,7 @@ export function CeoCommandDrawer({
                           <div className="px-3 pb-3 pt-2 border-t border-white/[0.06] bg-[#0D1017] space-y-2.5">
                             {sub.deliverable ? (
                               <>
-                                <div className="text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed">
-                                  {sub.deliverable}
-                                </div>
+                                <RichOutputRenderer text={sub.deliverable} />
                                 <div className="flex flex-wrap items-center gap-2 pt-1">
                                   <button
                                     type="button"

@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Copy,
   Cpu,
+  Download,
   ExternalLink,
   FileText,
   Hand,
@@ -32,8 +33,14 @@ import {
   VolumeX,
   Wrench,
 } from 'lucide-react';
-import type { LiveVoiceCallController } from '../hooks/useLiveVoiceCall.ts';
+import { downloadMarkdownFile } from '../lib/exportUtils.ts';
+import {
+  type LiveVoiceCallController,
+  speakTextWithBrowserTts,
+} from '../hooks/useLiveVoiceCall.ts';
+import { EmployeePortrait } from './EmployeePortrait.tsx';
 import { ModelPickerField } from './ModelPickerField.tsx';
+import { RichOutputRenderer } from './RichOutputRenderer.tsx';
 import type {
   AgentMemoryEntry,
   DepartmentConfig,
@@ -49,6 +56,7 @@ interface EmployeeInspectorProps {
   employee: EmployeeRecord | null;
   department: DepartmentConfig | null;
   chatMessages: EmployeeChatMessage[];
+  streamingChatText?: string | null;
   providers: ProviderCapability[];
   voiceCall: LiveVoiceCallController;
   activeCallEmployeeName?: string | null;
@@ -129,16 +137,11 @@ function formatDuration(totalSec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function getInitials(name: string): string {
-  const parts = name.replace(/^Dr\.\s+/i, '').trim().split(/\s+/);
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
-}
-
 export function EmployeeInspector({
   employee,
   department,
   chatMessages,
+  streamingChatText = null,
   providers,
   voiceCall,
   activeCallEmployeeName = null,
@@ -235,7 +238,7 @@ export function EmployeeInspector({
   // Auto-scroll chat & live voice transcript
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages.length, chatSending]);
+  }, [chatMessages.length, chatSending, streamingChatText]);
 
   useEffect(() => {
     liveTranscriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -319,6 +322,20 @@ export function EmployeeInspector({
     }
     stopAudio();
     setSpeakingId(id);
+
+    // When Gemini TTS isn't configured (e.g. OpenRouter/OpenAI), invoke browser TTS synchronously
+    // inside the user gesture so mobile browsers never block playback.
+    if (!geminiConfigured) {
+      const ok = speakTextWithBrowserTts(text, {
+        onEnd: () => setSpeakingId(null),
+      });
+      if (!ok) {
+        setSpeakingId(null);
+        setChatError('Browser voice playback is unavailable on this device.');
+      }
+      return;
+    }
+
     try {
       const res = await onSpeakText(employee.id, text);
       const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
@@ -333,15 +350,10 @@ export function EmployeeInspector({
       };
       await audio.play();
     } catch (err: unknown) {
-      // Graceful browser speech fallback when running purely on Custom APIs without Gemini TTS
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        const cleanText = text.replace(/[*#`_]+/g, '').trim().slice(0, 900);
-        const utter = new SpeechSynthesisUtterance(cleanText);
-        utter.onend = () => setSpeakingId(null);
-        utter.onerror = () => setSpeakingId(null);
-        window.speechSynthesis.speak(utter);
-        return;
-      }
+      const ok = speakTextWithBrowserTts(text, {
+        onEnd: () => setSpeakingId(null),
+      });
+      if (ok) return;
       setSpeakingId(null);
       setChatError(err instanceof Error ? err.message : 'Unable to generate voice audio.');
     }
@@ -440,14 +452,7 @@ export function EmployeeInspector({
       <div className="px-3.5 sm:px-4 py-3 border-b border-white/[0.08] bg-[#101319] shrink-0">
         <div className="flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span
-              className="w-10 h-10 rounded-xl shrink-0 flex items-center justify-center text-xs font-display font-bold text-white ring-1 ring-white/15"
-              style={{
-                backgroundColor: `#${employee.appearance.shirtColor.toString(16).padStart(6, '0')}`,
-              }}
-            >
-              {getInitials(employee.name)}
-            </span>
+            <EmployeePortrait employee={employee} size="lg" />
             <div className="min-w-0">
               <h2 className="font-display text-sm font-semibold text-white truncate">
                 {employee.name}
@@ -667,14 +672,7 @@ export function EmployeeInspector({
                       transform: `scale(${1 + activeLevel * 0.24})`,
                     }}
                   />
-                  <div
-                    className="relative z-10 w-16 h-16 rounded-full flex items-center justify-center text-base font-display font-bold text-white shadow-xl ring-2 ring-white/20"
-                    style={{
-                      backgroundColor: `#${employee.appearance.shirtColor.toString(16).padStart(6, '0')}`,
-                    }}
-                  >
-                    {getInitials(employee.name)}
-                  </div>
+                  <EmployeePortrait employee={employee} size="xl" className="relative z-10 shadow-xl" />
                 </div>
 
                 <div>
@@ -1026,13 +1024,13 @@ export function EmployeeInspector({
                           className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} animate-orbit-msg`}
                         >
                           <div
-                            className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                            className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
                               isUser
-                                ? 'bg-[#1D2A42] text-zinc-100 rounded-br-sm'
+                                ? 'bg-[#1D2A42] text-zinc-100 rounded-br-sm whitespace-pre-wrap'
                                 : 'bg-[#0C1017] text-zinc-200 border border-white/[0.08] rounded-bl-sm'
                             }`}
                           >
-                            {msg.text}
+                            {isUser ? msg.text : <RichOutputRenderer text={msg.text} />}
                           </div>
 
                           {!isUser && (
@@ -1081,10 +1079,22 @@ export function EmployeeInspector({
                         </div>
                       );
                     })}
+
+                    {streamingChatText && (
+                      <div className="flex flex-col items-start animate-orbit-msg">
+                        <div className="max-w-[90%] rounded-2xl rounded-bl-sm px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap bg-[#0C1017] text-zinc-100 border border-[#C9A461]/40">
+                          {streamingChatText}
+                          <span className="inline-block w-1.5 h-3.5 ml-1 bg-[#C9A461] align-middle animate-pulse" />
+                        </div>
+                        <span className="mt-1 px-1 text-[10px] text-[#E8D2A3]">
+                          Streaming live…
+                        </span>
+                      </div>
+                    )}
                   </>
                 )}
 
-                {chatSending && (
+                {chatSending && !streamingChatText && (
                   <div className="flex items-center gap-2 text-xs text-zinc-400 px-1">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C9A461]" />
                     <span>{firstName} is replying...</span>
@@ -1281,13 +1291,24 @@ export function EmployeeInspector({
                       </>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadMarkdownFile(
+                        `${employee.name}-${latestOutput.title}`,
+                        `# ${latestOutput.title}\n\n**Author:** ${employee.name} (${employee.role})\n\n${latestOutput.text}`
+                      )
+                    }
+                    className="min-h-[34px] px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[11px] text-zinc-200 inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3 h-3 text-[#C9A461]" />
+                    <span>.md</span>
+                  </button>
                 </div>
               </div>
               <div className="p-3.5 space-y-2">
                 <p className="text-[11px] font-medium text-emerald-300/90">{latestOutput.title}</p>
-                <div className="text-xs text-zinc-100 whitespace-pre-wrap leading-relaxed">
-                  {latestOutput.text}
-                </div>
+                <RichOutputRenderer text={latestOutput.text} />
               </div>
             </div>
           )}
@@ -1344,9 +1365,7 @@ export function EmployeeInspector({
 
                       {isOpen && (
                         <div className="px-3 pb-3 pt-2 border-t border-white/[0.06] space-y-2.5 bg-[#0D1017]">
-                          <div className="text-xs text-zinc-200 whitespace-pre-wrap leading-relaxed">
-                            {item.outputSummary}
-                          </div>
+                          <RichOutputRenderer text={item.outputSummary} />
                           <div className="flex items-center gap-2 pt-1">
                             <button
                               type="button"
@@ -1364,6 +1383,19 @@ export function EmployeeInspector({
                                   <span>Copy Output</span>
                                 </>
                               )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                downloadMarkdownFile(
+                                  `${employee.name}-${item.title}`,
+                                  `# ${item.title}\n\n**Author:** ${employee.name} (${employee.role})\n\n${item.outputSummary}`
+                                )
+                              }
+                              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#171C26] hover:bg-[#222938] text-[11px] text-zinc-200 inline-flex items-center gap-1.5"
+                            >
+                              <Download className="w-3 h-3 text-[#C9A461]" />
+                              <span>.md</span>
                             </button>
                             <button
                               type="button"

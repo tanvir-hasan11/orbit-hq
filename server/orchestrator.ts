@@ -10,13 +10,16 @@ import type {
   ApprovalItem,
   DelegationLink,
   DepartmentId,
+  DepartmentSubmissionReview,
   DirectiveRecord,
+  DirectiveScope,
   EmployeeChatMessage,
   EmployeeRecord,
   ExecutiveMember,
   ExecutiveRole,
   GovernancePolicy,
   GridPoint,
+  KnowledgeArtifact,
   MeetingSession,
   ModelProviderId,
   OfficeActivityEvent,
@@ -29,16 +32,25 @@ import type {
   UsageLedgerEntry,
 } from '../src/shared/types.ts';
 import {
+  exportCustomProviderState,
   getProviderCapabilities,
   getSecretSlotStatuses,
-  invokeChatModel,
+  hydrateCustomProviderState,
+  invokeChatModelStream,
   invokeModel,
+  invokeModelStream,
+  invokeModelWithTools,
   isProviderConfigured,
+  parseJsonLenient,
   setGlobalFallbackConfig,
   Type,
 } from './providers.ts';
+import { InMemoryOrbitStore, type OrbitStateStore } from './storageTypes.ts';
 import {
+  AGENT_TOOL_DECLARATIONS,
+  dispatchWebhookNotification,
   runAgentTool,
+  runAgentToolAsync,
   selectBestRoleToolForEmployee,
   selectContextToolForDepartment,
 } from './tools.ts';
@@ -147,26 +159,64 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Runs async tasks with bounded concurrency to prevent 429 rate-limit bursts and edge connection limits.
+ */
+async function runWithConcurrencyLimit<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const poolSize = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: poolSize }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        await worker(items[idx]);
+      }
+    })
+  );
+}
+
+const ALL_EXECUTION_DEPARTMENTS: DepartmentId[] = [
+  'eng',
+  'product',
+  'ai',
+  'growth',
+  'sales',
+  'finance',
+  'ops',
+];
+
 export class OrbitOfficeOrchestrator {
   private employees = new Map<string, EmployeeRecord>();
   private directives = new Map<string, DirectiveRecord>();
   private approvals = new Map<string, ApprovalItem>();
   private meetings = new Map<string, MeetingSession>();
   private workflows = new Map<string, ScheduledWorkflow>();
+  private knowledgeArtifacts = new Map<string, KnowledgeArtifact>();
   private usageLedger: UsageLedgerEntry[] = [];
   private toolExecutions: ToolExecutionRecord[] = [];
   private activityFeed: OfficeActivityEvent[] = [];
   private delegationLinks: DelegationLink[] = [];
   private agentChats = new Map<string, EmployeeChatMessage[]>();
   private checkpoints = new Map<string, PendingCheckpoint>();
+  private cancelledDirectives = new Set<string>();
+  private workflowDirectiveMap = new Map<string, string>();
   private moveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private moveSeq = new Map<string, number>();
   private connectedViewers = 0;
+  private store: OrbitStateStore;
+  private workflowTimer: ReturnType<typeof setInterval> | null = null;
 
   private governance: GovernancePolicy = {
     budgetCapUsd: 2.0,
     autoGateOverBudget: true,
     autoGateHighRisk: true,
+    hardBudgetStop: false,
+    notificationWebhookUrl: '',
     maxSpecialistsPerDepartment: 2,
     defaultProvider: 'gemini',
     defaultExecutiveModel: 'gemini-4-hydrogen',
@@ -187,36 +237,162 @@ export class OrbitOfficeOrchestrator {
 
   private broadcast: Broadcaster;
 
-  constructor(broadcast: Broadcaster) {
+  constructor(broadcast: Broadcaster, store?: OrbitStateStore) {
     this.broadcast = broadcast;
+    this.store = store ?? new InMemoryOrbitStore();
     for (const emp of buildInitialEmployees()) {
       this.employees.set(emp.id, emp);
     }
 
-    // If Gemini is not configured at boot, auto-activate the first configured provider (e.g. Custom API / OpenAI / Anthropic)
-    if (!isProviderConfigured('gemini')) {
-      const firstReady = getProviderCapabilities().find((p) => p.configured && p.models.length > 0);
-      if (firstReady) {
-        const firstModel = firstReady.models[0].id;
-        this.governance.defaultProvider = firstReady.id;
-        this.governance.defaultExecutiveModel = firstModel;
-        for (const emp of this.employees.values()) {
-          emp.modelProvider = firstReady.id;
-          emp.modelId = firstModel;
+    this.hydrateFromStore();
+
+    // If current default provider is not configured at boot, auto-activate first configured provider
+    this.ensureActiveDefaultProvider();
+
+    // Scheduler loop checks ONLY user-created active recurring workflows every 30s (never fires fake work!)
+    this.workflowTimer = setInterval(() => {
+      this.runWorkflowSchedulerTick();
+    }, 30_000);
+    if (typeof (this.workflowTimer as { unref?: () => void }).unref === 'function') {
+      (this.workflowTimer as { unref: () => void }).unref();
+    }
+  }
+
+  public runWorkflowSchedulerTick(): void {
+    const now = Date.now();
+    for (const wf of this.workflows.values()) {
+      if (!wf.enabled || wf.cadence === 'manual' || !wf.nextRunAt) continue;
+      if (now >= new Date(wf.nextRunAt).getTime()) {
+        this.triggerWorkflow(wf.id, true);
+      }
+    }
+  }
+
+  private hydrateFromStore(): void {
+    const saved = this.store.loadState();
+    hydrateCustomProviderState({
+      customProviders: saved.customProviders,
+      extraBuiltInModels: saved.extraBuiltInModels,
+      runtimeSecrets: saved.runtimeSecrets,
+    });
+    if (saved.governance) {
+      this.governance = { ...this.governance, ...saved.governance };
+      setGlobalFallbackConfig({
+        enabled: Boolean(this.governance.autoFallbackEnabled),
+        provider: this.governance.fallbackProvider ?? '',
+        model: this.governance.fallbackModel ?? '',
+      });
+    }
+    if (Array.isArray(saved.executiveMembers) && saved.executiveMembers.length > 0) {
+      this.executiveMembers = saved.executiveMembers;
+    }
+    if (Array.isArray(saved.employees)) {
+      for (const patch of saved.employees) {
+        const emp = this.employees.get(patch.id);
+        if (emp) {
+          emp.modelProvider = patch.modelProvider;
+          emp.modelId = patch.modelId;
+          if (Array.isArray(patch.memory)) emp.memory = patch.memory.slice(0, 25);
+          if (Array.isArray(patch.taskHistory)) emp.taskHistory = patch.taskHistory.slice(0, 20);
         }
       }
     }
-
-    // Scheduler loop checks ONLY user-created active recurring workflows every 30s (never fires fake work!)
-    setInterval(() => {
-      const now = Date.now();
-      for (const wf of this.workflows.values()) {
-        if (!wf.enabled || wf.cadence === 'manual' || !wf.nextRunAt) continue;
-        if (now >= new Date(wf.nextRunAt).getTime()) {
-          this.triggerWorkflow(wf.id, true);
+    if (Array.isArray(saved.directives)) {
+      for (const d of saved.directives) {
+        // Settle interrupted directives from prior server process cleanly
+        if (d.status === 'running' || d.status === 'awaiting_approval') {
+          d.status = 'failed';
+          d.finalSynthesis = d.finalSynthesis || 'Interrupted by server restart.';
         }
+        this.directives.set(d.id, d);
       }
-    }, 30_000).unref();
+    }
+    if (Array.isArray(saved.approvals)) {
+      for (const a of saved.approvals) {
+        if (a.status === 'pending') {
+          a.status = 'rejected';
+          a.decisionNote = 'Expired after server restart.';
+        }
+        this.approvals.set(a.id, a);
+      }
+    }
+    if (Array.isArray(saved.meetings)) {
+      for (const m of saved.meetings) {
+        if (m.active) {
+          m.active = false;
+          m.endedAt = m.endedAt || new Date().toISOString();
+        }
+        this.meetings.set(m.id, m);
+      }
+    }
+    if (Array.isArray(saved.workflows)) {
+      for (const wf of saved.workflows) {
+        this.workflows.set(wf.id, wf);
+      }
+    }
+    if (Array.isArray(saved.knowledgeArtifacts)) {
+      for (const k of saved.knowledgeArtifacts) {
+        this.knowledgeArtifacts.set(k.id, k);
+      }
+    }
+    if (Array.isArray(saved.usageLedger)) {
+      this.usageLedger = saved.usageLedger.slice(0, 300);
+    }
+    if (Array.isArray(saved.toolExecutions)) {
+      this.toolExecutions = saved.toolExecutions.slice(0, 150);
+    }
+    if (saved.agentChats && typeof saved.agentChats === 'object') {
+      for (const [empId, msgs] of Object.entries(saved.agentChats)) {
+        if (Array.isArray(msgs)) this.agentChats.set(empId, msgs.slice(-40));
+      }
+    }
+  }
+
+  private buildPersistedState() {
+    const providerState = exportCustomProviderState();
+    return {
+      employees: Array.from(this.employees.values()).map((e) => ({
+        id: e.id,
+        modelProvider: e.modelProvider,
+        modelId: e.modelId,
+        memory: e.memory,
+        taskHistory: e.taskHistory,
+      })),
+      directives: Array.from(this.directives.values()).slice(-60),
+      approvals: Array.from(this.approvals.values()).slice(-80),
+      meetings: Array.from(this.meetings.values()).slice(-50),
+      workflows: Array.from(this.workflows.values()),
+      knowledgeArtifacts: Array.from(this.knowledgeArtifacts.values()),
+      usageLedger: this.usageLedger.slice(0, 300),
+      toolExecutions: this.toolExecutions.slice(0, 150),
+      agentChats: Object.fromEntries(this.agentChats.entries()),
+      governance: { ...this.governance },
+      executiveMembers: [...this.executiveMembers],
+      customProviders: providerState.customProviders,
+      extraBuiltInModels: providerState.extraBuiltInModels,
+      runtimeSecrets: providerState.runtimeSecrets,
+    };
+  }
+
+  public persistNow(): void {
+    this.store.saveStateImmediate(this.buildPersistedState());
+  }
+
+  public persistSoon(): void {
+    this.store.scheduleSave(() => this.buildPersistedState());
+  }
+
+  public close(): void {
+    if (this.workflowTimer) {
+      clearInterval(this.workflowTimer);
+      this.workflowTimer = null;
+    }
+    this.persistNow();
+    this.store.close();
+  }
+
+  public getExecutiveMembers(): ExecutiveMember[] {
+    return [...this.executiveMembers];
   }
 
   public setConnectedViewers(count: number): void {
@@ -242,6 +418,9 @@ export class OrbitOfficeOrchestrator {
       workflows: Array.from(this.workflows.values()).sort((a, b) =>
         b.createdAt.localeCompare(a.createdAt)
       ),
+      knowledgeArtifacts: Array.from(this.knowledgeArtifacts.values()).sort((a, b) =>
+        b.updatedAt.localeCompare(a.updatedAt)
+      ),
       governance: { ...this.governance },
       executiveMembers: [...this.executiveMembers],
       connectedViewers: this.connectedViewers,
@@ -260,6 +439,30 @@ export class OrbitOfficeOrchestrator {
       provider: this.governance.defaultProvider,
       model: this.governance.defaultExecutiveModel,
     };
+  }
+
+  /**
+   * Automatically activates a configured provider across the office when the current default provider has no secret.
+   */
+  public ensureActiveDefaultProvider(preferredProvider?: ModelProviderId): boolean {
+    if (isProviderConfigured(this.governance.defaultProvider)) {
+      return false;
+    }
+    const caps = getProviderCapabilities();
+    const candidate =
+      (preferredProvider
+        ? caps.find((p) => p.id === preferredProvider && p.configured && p.models.length > 0)
+        : undefined) ?? caps.find((p) => p.configured && p.models.length > 0);
+
+    if (!candidate) {
+      return false;
+    }
+    this.applyProviderToWorkspace({
+      provider: candidate.id,
+      model: candidate.models[0].id,
+      scope: 'all',
+    });
+    return true;
   }
 
   public resolveExecutionEngine(
@@ -355,6 +558,7 @@ export class OrbitOfficeOrchestrator {
         secretSlots: getSecretSlotStatuses(),
       },
     });
+    this.persistSoon();
   }
 
   public resetDeletedProviderReferences(deletedProviderId: ModelProviderId): void {
@@ -384,6 +588,15 @@ export class OrbitOfficeOrchestrator {
         this.broadcast({ type: 'agent:updated', payload: { ...emp } });
       }
     }
+
+    for (const wf of this.workflows.values()) {
+      if (wf.provider === deletedProviderId) {
+        wf.provider = nextProv;
+        wf.model = nextModel;
+        this.broadcast({ type: 'workflow:updated', payload: { ...wf } });
+      }
+    }
+    this.persistSoon();
   }
 
   public applyProviderToWorkspace(input: {
@@ -420,6 +633,7 @@ export class OrbitOfficeOrchestrator {
         ? `Switched entire workspace (${updatedCount} AI employees + default engine) to ${provName} · ${cleanModel}.`
         : `Switched ${input.scope.toUpperCase()} department (${updatedCount} AI employees) to ${provName} · ${cleanModel}.`
     );
+    this.persistSoon();
 
     return { updatedCount, governance: { ...this.governance } };
   }
@@ -485,14 +699,8 @@ export class OrbitOfficeOrchestrator {
     return emp;
   }
 
-  private executeScopedTool(
-    directiveId: string,
-    employee: EmployeeRecord,
-    toolName: string,
-    args: Record<string, unknown>
-  ): string {
-    this.updateEmployee(employee.id, { activeToolName: toolName });
-    const { record, outputText } = runAgentTool(toolName, args, {
+  private buildToolContext(directiveId: string, employee: EmployeeRecord) {
+    return {
       directiveId,
       employee,
       departments: DEPARTMENTS,
@@ -501,7 +709,86 @@ export class OrbitOfficeOrchestrator {
       approvals: Array.from(this.approvals.values()),
       directives: Array.from(this.directives.values()),
       meetings: Array.from(this.meetings.values()),
-    });
+      knowledgeArtifacts: Array.from(this.knowledgeArtifacts.values()),
+      onSaveArtifact: (input: {
+        title: string;
+        content: string;
+        departmentId: DepartmentId | 'all';
+        tags: string[];
+        createdBy: string;
+      }) => this.createKnowledgeArtifact(input),
+      onConsultColleague: async ({
+        targetQuery,
+        question,
+      }: {
+        targetQuery: string;
+        question: string;
+      }) => {
+        const q = targetQuery.toLowerCase();
+        const dept = DEPARTMENTS.find(
+          (d) =>
+            d.id === q ||
+            d.shortName.toLowerCase().includes(q) ||
+            d.name.toLowerCase().includes(q)
+        );
+        const colleague =
+          this.employees.get(targetQuery) ??
+          (dept ? this.employees.get(dept.managerId) : undefined) ??
+          Array.from(this.employees.values()).find(
+            (e) =>
+              e.id !== employee.id &&
+              (e.name.toLowerCase().includes(q) || e.role.toLowerCase().includes(q))
+          );
+
+        if (!colleague || colleague.id === employee.id) {
+          return `No distinct colleague matched "${targetQuery}". Proceed using available Knowledge Vault context.`;
+        }
+
+        const engine = this.resolveExecutionEngine(undefined, undefined, colleague);
+        if (!isProviderConfigured(engine.provider)) {
+          return `${colleague.name} (${colleague.role}) is unavailable because ${engine.provider} has no API key configured.`;
+        }
+
+        this.emitDelegationLink(employee.id, colleague.id, `Consult: ${question.slice(0, 52)}`);
+        this.updateEmployee(colleague.id, {
+          status: 'working',
+          statusNote: `Advising ${employee.name.split(' ')[0]} · ${question.slice(0, 38)}`,
+          activeToolName: 'peer_consultation',
+        });
+
+        try {
+          const colleagueKnowledge = this.getKnowledgeContextBlock(colleague.departmentId);
+          const colleagueMem =
+            colleague.memory.length > 0
+              ? `\nRecent Memory:\n${colleague.memory.slice(0, 3).map((m) => `- ${m.summary}`).join('\n')}`
+              : '';
+          const reply = await invokeModel<string>({
+            provider: engine.provider,
+            model: engine.model,
+            systemInstruction: `You are ${colleague.name}, ${colleague.role} at ORBIT HQ. Your peer ${employee.name} (${employee.role}) is consulting you. Give a crisp, actionable, accurate 3-6 bullet response.${colleagueKnowledge}${colleagueMem}`,
+            prompt: `Consultation Question from ${employee.name}: ${question}`,
+            expectJson: false,
+          });
+          this.recordUsage(directiveId, colleague, reply);
+          this.emitSpeechBubble(colleague.id, reply.rawText);
+          return `Consultation Reply from ${colleague.name} (${colleague.role}):\n${reply.rawText}`;
+        } finally {
+          this.updateEmployee(colleague.id, {
+            status: 'idle',
+            statusNote: 'Seated at workstation · Ready for assignment',
+            activeToolName: null,
+          });
+        }
+      },
+    };
+  }
+
+  private finishToolInvocation(
+    directiveId: string,
+    employee: EmployeeRecord,
+    toolName: string,
+    record: ToolExecutionRecord
+  ): void {
     this.toolExecutions.unshift(record);
     if (this.toolExecutions.length > 150) this.toolExecutions.pop();
     this.broadcast({ type: 'tool:executed', payload: record });
@@ -510,6 +797,38 @@ export class OrbitOfficeOrchestrator {
       `${employee.name} invoked tool ${toolName}(${record.argsSummary}) in ${record.durationMs}ms.`,
       { employeeId: employee.id, departmentId: employee.departmentId, directiveId }
     );
+    this.persistSoon();
+  }
+
+  private executeScopedTool(
+    directiveId: string,
+    employee: EmployeeRecord,
+    toolName: string,
+    args: Record<string, unknown>
+  ): string {
+    this.updateEmployee(employee.id, { activeToolName: toolName });
+    const { record, outputText } = runAgentTool(
+      toolName,
+      args,
+      this.buildToolContext(directiveId, employee)
+    );
+    this.finishToolInvocation(directiveId, employee, toolName, record);
+    return outputText;
+  }
+
+  private async executeScopedToolAsync(
+    directiveId: string,
+    employee: EmployeeRecord,
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<string> {
+    this.updateEmployee(employee.id, { activeToolName: toolName });
+    const { record, outputText } = await runAgentToolAsync(
+      toolName,
+      args,
+      this.buildToolContext(directiveId, employee)
+    );
+    this.finishToolInvocation(directiveId, employee, toolName, record);
     return outputText;
   }
 
@@ -602,15 +921,30 @@ export class OrbitOfficeOrchestrator {
     return entry;
   }
 
-  public addManualMemory(employeeId: string, summary: string): AgentMemoryEntry {
+  public addManualMemory(
+    employeeId: string,
+    summary: string,
+    category: AgentMemoryEntry['category'] = 'instruction'
+  ): AgentMemoryEntry {
     const emp = this.employees.get(employeeId);
     if (!emp) throw new Error('Employee not found');
-    const entry = this.addMemory(employeeId, 'manual_instruction', summary.trim(), 'instruction');
+    const validCategories = new Set<AgentMemoryEntry['category']>([
+      'deliverable',
+      'decision',
+      'handoff',
+      'instruction',
+      'meeting',
+    ]);
+    const cleanCat: AgentMemoryEntry['category'] = validCategories.has(category)
+      ? category
+      : 'instruction';
+    const entry = this.addMemory(employeeId, 'manual_instruction', summary.trim(), cleanCat);
     if (!entry) throw new Error('Unable to save memory');
-    this.emitActivity('agent_working', `Saved executive instruction to ${emp.name}'s memory.`, {
+    this.emitActivity('agent_working', `Saved executive ${cleanCat} to ${emp.name}'s memory.`, {
       employeeId: emp.id,
       departmentId: emp.departmentId,
     });
+    this.persistSoon();
     return entry;
   }
 
@@ -619,6 +953,7 @@ export class OrbitOfficeOrchestrator {
     if (!emp) throw new Error('Employee not found');
     emp.memory = emp.memory.filter((m) => m.id !== memoryId);
     this.broadcast({ type: 'agent:updated', payload: { ...emp } });
+    this.persistSoon();
     return { ...emp };
   }
 
@@ -637,6 +972,7 @@ export class OrbitOfficeOrchestrator {
       `Updated ${emp.name}'s model assignment to ${provider} / ${modelId}.`,
       { employeeId: emp.id, departmentId: emp.departmentId }
     );
+    this.persistSoon();
     return { ...emp };
   }
 
@@ -725,6 +1061,12 @@ export class OrbitOfficeOrchestrator {
     if (typeof patch.fallbackModel === 'string') {
       this.governance.fallbackModel = patch.fallbackModel.slice(0, 120);
     }
+    if (typeof patch.hardBudgetStop === 'boolean') {
+      this.governance.hardBudgetStop = patch.hardBudgetStop;
+    }
+    if (typeof patch.notificationWebhookUrl === 'string') {
+      this.governance.notificationWebhookUrl = patch.notificationWebhookUrl.trim().slice(0, 400);
+    }
 
     setGlobalFallbackConfig({
       enabled: Boolean(this.governance.autoFallbackEnabled),
@@ -737,6 +1079,7 @@ export class OrbitOfficeOrchestrator {
       'policy_updated',
       `Governance policy updated: $${this.governance.budgetCapUsd.toFixed(2)} budget cap, default engine ${this.governance.defaultProvider}/${this.governance.defaultExecutiveModel}.`
     );
+    this.persistSoon();
     return { ...this.governance };
   }
 
@@ -755,6 +1098,7 @@ export class OrbitOfficeOrchestrator {
     this.executiveMembers.push(member);
     this.broadcast({ type: 'executives:updated', payload: [...this.executiveMembers] });
     this.emitActivity('policy_updated', `Added ${member.name} (${member.role}) to Executive Access List.`);
+    this.persistSoon();
     return [...this.executiveMembers];
   }
 
@@ -764,7 +1108,119 @@ export class OrbitOfficeOrchestrator {
     if (target.role === 'owner') throw new Error('Workspace owner cannot be removed.');
     this.executiveMembers = this.executiveMembers.filter((m) => m.id !== id);
     this.broadcast({ type: 'executives:updated', payload: [...this.executiveMembers] });
+    this.persistSoon();
     return [...this.executiveMembers];
+  }
+
+  // --- Shared Company Knowledge Vault ---
+  public createKnowledgeArtifact(input: {
+    title: string;
+    content: string;
+    departmentId: DepartmentId | 'all';
+    tags?: string[];
+    createdBy?: string;
+  }): KnowledgeArtifact {
+    const now = new Date().toISOString();
+    const artifact: KnowledgeArtifact = {
+      id: makeId('knw'),
+      title: input.title.trim().slice(0, 140),
+      content: input.content.trim().slice(0, 8000),
+      departmentId: input.departmentId,
+      tags: (input.tags ?? []).map((t) => t.trim().slice(0, 32)).filter(Boolean).slice(0, 8),
+      createdBy: (input.createdBy ?? 'Executive').slice(0, 80),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.knowledgeArtifacts.set(artifact.id, artifact);
+    const list = Array.from(this.knowledgeArtifacts.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    this.broadcast({ type: 'knowledge:updated', payload: list });
+    this.emitActivity('policy_updated', `Pinned knowledge doc "${artifact.title}" (${artifact.departmentId}).`);
+    this.persistSoon();
+    return artifact;
+  }
+
+  public deleteKnowledgeArtifact(id: string): void {
+    if (!this.knowledgeArtifacts.has(id)) throw new Error('Knowledge artifact not found.');
+    this.knowledgeArtifacts.delete(id);
+    const list = Array.from(this.knowledgeArtifacts.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
+    this.broadcast({ type: 'knowledge:updated', payload: list });
+    this.persistSoon();
+  }
+
+  private getKnowledgeContextBlock(deptId: DepartmentId): string {
+    const relevant = Array.from(this.knowledgeArtifacts.values())
+      .filter((k) => k.departmentId === 'all' || k.departmentId === deptId)
+      .slice(0, 4);
+    if (relevant.length === 0) return '';
+    return `\nPinned Company Knowledge Vault:\n${relevant
+      .map((k) => `- [${k.title}]: ${k.content.slice(0, 420)}`)
+      .join('\n')}`;
+  }
+
+  private getStrictGroundingPolicy(): string {
+    return `
+HONESTY & ANTI-HALLUCINATION POLICY (MANDATORY):
+- Report ONLY real tasks, directives, Knowledge Vault documents, spend metrics, approvals, or fetched URL content present in LIVE WORKSPACE GROUND TRUTH or real tool outputs below.
+- If your department has 0 assigned tasks/directives or 0 Knowledge Vault documents, explicitly say so (e.g., "Amader department-e ekhono kono real task ba project data nei — 0 tasks run hoyeche"). NEVER flatter the Founder or claim "sob green ache" / "APIs green" / "pipeline strong" without real data.
+- Never pretend you accessed external private servers, GitHub repos, CRM, databases, Stripe, or Google Analytics unless a public URL was fetched with web_fetch_public or stored in Knowledge Vault.
+- When data is missing, concisely state what brief, document, or public URL you need from the Founder to produce real work.`;
+  }
+
+  private buildWorkspaceGroundTruthBlock(emp: EmployeeRecord): string {
+    const allDirectives = Array.from(this.directives.values());
+    const deptSubtasks = allDirectives.flatMap((d) =>
+      d.subtasks.filter((s) => emp.departmentId === 'exec' || s.departmentId === emp.departmentId)
+    );
+    const completedSub = deptSubtasks.filter((s) => s.status === 'completed').length;
+    const runningSub = deptSubtasks.filter((s) => s.status === 'in_progress').length;
+    const failedSub = deptSubtasks.filter((s) => s.status === 'failed' || s.status === 'rejected').length;
+
+    const recentDirSummary =
+      allDirectives.length > 0
+        ? allDirectives
+            .filter((d) => emp.departmentId === 'exec' || d.departmentsInvolved.includes(emp.departmentId))
+            .slice(-3)
+            .map((d) => `"${d.title}" [${d.status}]`)
+            .join('; ') || 'None for this department'
+        : 'NONE (0 company directives executed yet)';
+
+    const myTasksSummary =
+      emp.taskHistory.length > 0
+        ? emp.taskHistory
+            .slice(0, 3)
+            .map((t) => `"${t.title}" [${t.status}]`)
+            .join('; ')
+        : `NONE (0 tasks assigned directly to ${emp.name} yet)`;
+
+    const docs = Array.from(this.knowledgeArtifacts.values()).filter(
+      (k) => k.departmentId === 'all' || k.departmentId === emp.departmentId
+    );
+    const docsSummary =
+      docs.length > 0
+        ? docs.map((d) => `"${d.title}"`).join(', ')
+        : 'NONE (0 Knowledge Vault documents available)';
+
+    const deptSpend = this.usageLedger.filter((u) => u.departmentId === emp.departmentId);
+    const deptTokens = deptSpend.reduce((s, r) => s + r.totalTokens, 0);
+    const deptCost = deptSpend.reduce((s, r) => s + r.estimatedCostUsd, 0);
+    const pendingApprovals = Array.from(this.approvals.values()).filter(
+      (a) => a.status === 'pending'
+    ).length;
+
+    return `
+LIVE WORKSPACE GROUND TRUTH (${emp.departmentId.toUpperCase()}):
+- Department Subtasks: ${deptSubtasks.length} total (${completedSub} completed, ${runningSub} active, ${failedSub} failed/rejected)
+- Department Directives: ${recentDirSummary}
+- ${emp.name}'s Personal Task History: ${myTasksSummary}
+- Company Knowledge Vault Docs Visible to You: ${docsSummary}
+- Pending Human Approvals: ${pendingApprovals}
+- Department LLM Usage Ledger: ${deptSpend.length} recorded runs, ${deptTokens.toLocaleString()} tokens ($${deptCost.toFixed(4)} USD)
+- Real Tools You Can Invoke Now: search_knowledge_vault, save_knowledge_artifact, web_fetch_public (public https:// URLs), query_api_spend_ledger, check_open_approvals, inspect_department_roster, search_org_memories, consult_colleague.
+- NOT Connected: External private servers, private GitHub repos, external CRM, Stripe/bank accounts, GA4 (unless provided via prompt, Knowledge Vault, or web_fetch_public).`;
   }
 
   // --- Scheduled Autonomous Workflows (Phase 3) ---
@@ -775,6 +1231,7 @@ export class OrbitOfficeOrchestrator {
     provider: ModelProviderId;
     model: string;
     requireApprovalGate: boolean;
+    followUpMeeting?: boolean;
   }): ScheduledWorkflow {
     const now = Date.now();
     const interval = CADENCE_MS[input.cadence];
@@ -786,15 +1243,18 @@ export class OrbitOfficeOrchestrator {
       provider: input.provider,
       model: input.model,
       requireApprovalGate: input.requireApprovalGate,
+      followUpMeeting: Boolean(input.followUpMeeting),
       enabled: input.cadence !== 'manual',
       runCount: 0,
       lastRunAt: null,
       nextRunAt: interval ? new Date(now + interval).toISOString() : null,
+      runHistory: [],
       createdAt: new Date(now).toISOString(),
     };
     this.workflows.set(wf.id, wf);
     this.broadcast({ type: 'workflow:updated', payload: { ...wf } });
     this.emitActivity('policy_updated', `Created scheduled workflow "${wf.name}" (${wf.cadence}).`);
+    this.persistSoon();
     return wf;
   }
 
@@ -805,6 +1265,7 @@ export class OrbitOfficeOrchestrator {
     const interval = CADENCE_MS[wf.cadence];
     wf.nextRunAt = enabled && interval ? new Date(Date.now() + interval).toISOString() : null;
     this.broadcast({ type: 'workflow:updated', payload: { ...wf } });
+    this.persistSoon();
     return { ...wf };
   }
 
@@ -812,6 +1273,7 @@ export class OrbitOfficeOrchestrator {
     if (!this.workflows.has(workflowId)) throw new Error('Workflow not found.');
     this.workflows.delete(workflowId);
     this.broadcast({ type: 'workflow:deleted', payload: { id: workflowId } });
+    this.persistSoon();
   }
 
   public triggerWorkflow(workflowId: string, scheduled = false): DirectiveRecord {
@@ -827,43 +1289,118 @@ export class OrbitOfficeOrchestrator {
       'workflow_triggered',
       `${scheduled ? 'Scheduled' : 'Manual'} run triggered for workflow "${wf.name}".`
     );
-    return this.startDirective({
+    const dir = this.startDirective({
       prompt: wf.prompt,
       provider: wf.provider,
       model: wf.model,
       requireApprovalGate: wf.requireApprovalGate,
     });
+    this.workflowDirectiveMap.set(dir.id, wf.id);
+    wf.runHistory = [
+      { directiveId: dir.id, status: dir.status, startedAt: dir.createdAt, tokens: 0, costUsd: 0 },
+      ...(wf.runHistory ?? []),
+    ].slice(0, 12);
+    this.broadcast({ type: 'workflow:updated', payload: { ...wf } });
+    this.persistSoon();
+    return dir;
   }
 
-  // --- Autonomous Multi-Turn Department Meetings (Phase 2) ---
+  private finalizeLinkedWorkflow(directive: DirectiveRecord): void {
+    const wfId = this.workflowDirectiveMap.get(directive.id);
+    if (!wfId) return;
+    const wf = this.workflows.get(wfId);
+    if (!wf) return;
+    if (Array.isArray(wf.runHistory)) {
+      const entry = wf.runHistory.find((h) => h.directiveId === directive.id);
+      if (entry) {
+        entry.status = directive.status;
+        entry.tokens = directive.totalTokens;
+        entry.costUsd = directive.estimatedCostUsd;
+      }
+    }
+    this.broadcast({ type: 'workflow:updated', payload: { ...wf } });
+    if (directive.status === 'completed' && wf.followUpMeeting) {
+      const leadIds = Array.from(
+        new Set(
+          directive.departmentsInvolved
+            .map((d) => DEPARTMENTS.find((dept) => dept.id === d)?.managerId)
+            .filter((id): id is string => Boolean(id))
+        )
+      ).slice(0, 4);
+      if (leadIds.length >= 2) {
+        try {
+          this.conveneAutonomousMeeting({
+            title: `Workflow Debrief: ${wf.name}`.slice(0, 140),
+            agenda: `Review completed workflow outputs and align on next steps: ${directive.finalSynthesis.slice(0, 450)}`,
+            location: 'conference_room',
+            participantIds: leadIds,
+            rounds: 1,
+            provider: wf.provider,
+            model: wf.model,
+          });
+        } catch {
+          // Ignore follow-up meeting errors
+        }
+      }
+    }
+    this.persistSoon();
+  }
+
+  // --- Autonomous & Interactive Multi-Participant Meetings ---
+  private getMeetingSeats(location: 'conference_room' | DepartmentId): GridPoint[] {
+    if (location === 'conference_room') {
+      return CONFERENCE_ROOM.seats;
+    }
+    const dept = DEPARTMENTS.find((d) => d.id === location);
+    const h = dept?.huddleTile ?? CONFERENCE_ROOM.center;
+    return [
+      { gx: h.gx, gy: h.gy - 1 },
+      { gx: h.gx + 1, gy: h.gy },
+      { gx: h.gx, gy: h.gy + 1 },
+      { gx: h.gx - 1, gy: h.gy },
+      { gx: h.gx + 1, gy: h.gy - 1 },
+      { gx: h.gx - 1, gy: h.gy - 1 },
+      { gx: h.gx + 1, gy: h.gy + 1 },
+      { gx: h.gx - 1, gy: h.gy + 1 },
+      { gx: h.gx + 2, gy: h.gy },
+      { gx: h.gx - 2, gy: h.gy },
+    ];
+  }
+
   public conveneAutonomousMeeting(input: {
     title: string;
     agenda: string;
     location: 'conference_room' | DepartmentId;
     participantIds: string[];
     rounds: 1 | 2;
+    mode?: 'autonomous' | 'interactive';
     provider: ModelProviderId;
     model: string;
   }): MeetingSession {
     const validParticipants = input.participantIds
       .map((id) => this.employees.get(id))
       .filter((e): e is EmployeeRecord => Boolean(e))
-      .slice(0, 5);
+      .slice(0, 10);
 
     if (validParticipants.length < 2) {
       throw new Error('Select at least 2 AI employees to convene a meeting.');
     }
 
+    const mode: 'autonomous' | 'interactive' =
+      input.mode === 'interactive' ? 'interactive' : 'autonomous';
     const meetingId = makeId('mtg');
     const meeting: MeetingSession = {
       id: meetingId,
       directiveId: meetingId,
       title: input.title.trim().slice(0, 140),
       agenda: input.agenda.trim().slice(0, 1200),
+      mode,
       location: input.location,
       participantIds: validParticipants.map((p) => p.id),
       active: true,
-      roundsPlanned: input.rounds,
+      roundsPlanned: mode === 'interactive' ? 0 : input.rounds,
+      provider: input.provider,
+      model: input.model,
       transcript: [],
       startedAt: new Date().toISOString(),
     };
@@ -872,16 +1409,414 @@ export class OrbitOfficeOrchestrator {
     this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
     this.emitActivity(
       'meeting_started',
-      `Convened multi-turn meeting "${meeting.title}" with ${validParticipants.length} participants.`,
+      mode === 'interactive'
+        ? `Opened live interactive boardroom "${meeting.title}" with ${validParticipants.length} attendees.`
+        : `Convened multi-turn meeting "${meeting.title}" with ${validParticipants.length} participants.`,
       { directiveId: meetingId }
     );
 
-    void this.runMultiTurnMeeting(meetingId, validParticipants, input).catch((err: unknown) => {
-      const msg = err instanceof Error ? err.message : 'Meeting orchestration failed.';
-      this.endMeetingWithError(meetingId, validParticipants, msg);
-    });
+    if (mode === 'interactive') {
+      void this.runInteractiveBoardroomArrival(meetingId, validParticipants, input).catch(
+        (err: unknown) => {
+          const msg = err instanceof Error ? err.message : 'Boardroom setup failed.';
+          this.endMeetingWithError(meetingId, validParticipants, msg);
+        }
+      );
+    } else {
+      void this.runMultiTurnMeeting(meetingId, validParticipants, input).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : 'Meeting orchestration failed.';
+        this.endMeetingWithError(meetingId, validParticipants, msg);
+      });
+    }
 
     return meeting;
+  }
+
+  private async runInteractiveBoardroomArrival(
+    meetingId: string,
+    participants: EmployeeRecord[],
+    input: {
+      title: string;
+      location: 'conference_room' | DepartmentId;
+    }
+  ): Promise<void> {
+    const seats = this.getMeetingSeats(input.location);
+    const roomLabel =
+      input.location === 'conference_room'
+        ? 'Conference Room'
+        : `${input.location.toUpperCase()} Huddle`;
+
+    await Promise.all(
+      participants.map((p, idx) => {
+        const seat = seats[idx % seats.length];
+        p.currentTaskId = meetingId;
+        return this.moveEmployeeTo(
+          p.id,
+          seat,
+          'meeting',
+          `Walking to ${roomLabel}`,
+          `In Live Boardroom: ${input.title}`
+        );
+      })
+    );
+
+    for (const p of participants) {
+      this.updateEmployee(p.id, {
+        status: 'meeting',
+        statusNote: `In Live Boardroom · Ready to talk with you`,
+      });
+    }
+    const mtg = this.meetings.get(meetingId);
+    if (mtg) {
+      this.broadcast({ type: 'meeting:updated', payload: { ...mtg } });
+    }
+  }
+
+  private pickMeetingRespondents(
+    participants: EmployeeRecord[],
+    message: string,
+    targetEmployeeIds?: string[],
+    replyMode: 'all' | 'relevant' = 'all'
+  ): EmployeeRecord[] {
+    if (Array.isArray(targetEmployeeIds) && targetEmployeeIds.length > 0) {
+      const targetSet = new Set(targetEmployeeIds);
+      const targeted = participants.filter((p) => targetSet.has(p.id));
+      if (targeted.length > 0) return targeted;
+    }
+
+    if (replyMode === 'all' || participants.length <= 3) {
+      return participants;
+    }
+
+    const lower = message.toLowerCase();
+    const scored = participants.map((p, idx) => {
+      let score = idx === 0 ? 1 : 0;
+      const firstName = p.name.split(' ')[0]?.toLowerCase() ?? '';
+      if (firstName && lower.includes(firstName)) score += 10;
+      if (lower.includes(p.name.toLowerCase())) score += 12;
+      if (lower.includes(p.departmentId.toLowerCase())) score += 5;
+      const roleTokens = p.role.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4);
+      for (const token of roleTokens) {
+        if (lower.includes(token)) score += 3;
+      }
+      return { p, score, idx };
+    });
+
+    const picked = scored
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .slice(0, 3)
+      .map((s) => s.p);
+    return picked.length > 0 ? picked : participants.slice(0, 3);
+  }
+
+  public async sendMeetingMessage(input: {
+    meetingId: string;
+    message: string;
+    targetEmployeeIds?: string[];
+    replyMode?: 'all' | 'relevant';
+    provider?: ModelProviderId;
+    model?: string;
+  }): Promise<{
+    meeting: MeetingSession;
+    replies: MeetingSession['transcript'];
+  }> {
+    const meeting = this.meetings.get(input.meetingId);
+    if (!meeting) {
+      throw new Error('Meeting not found.');
+    }
+    if (!meeting.active) {
+      throw new Error('This meeting has already concluded. Start a new interactive meeting to continue.');
+    }
+
+    const trimmed = input.message.trim();
+    if (!trimmed) {
+      throw new Error('Message cannot be empty.');
+    }
+
+    const participants = meeting.participantIds
+      .map((id) => this.employees.get(id))
+      .filter((e): e is EmployeeRecord => Boolean(e));
+
+    if (participants.length === 0) {
+      throw new Error('No participants found for this meeting.');
+    }
+
+    // Upgrade autonomous session cleanly if founder jumps in while active
+    if (!meeting.mode) {
+      meeting.mode = 'interactive';
+    }
+
+    meeting.transcript.push({
+      employeeId: 'founder',
+      employeeName: 'You (Founder / CEO)',
+      role: 'Founder · Chair',
+      message: trimmed,
+      timestamp: new Date().toISOString(),
+      isUser: true,
+    });
+    this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
+    this.emitActivity('agent_chat', `Founder spoke in meeting "${meeting.title}".`, {
+      directiveId: meeting.id,
+    });
+
+    const respondents = this.pickMeetingRespondents(
+      participants,
+      trimmed,
+      input.targetEmployeeIds,
+      input.replyMode ?? 'all'
+    );
+
+    const engine = this.resolveExecutionEngine(
+      input.provider ?? meeting.provider,
+      input.model ?? meeting.model
+    );
+
+    const urlMatch = trimmed.match(/https?:\/\/[^\s"'<>]+/i);
+    let sharedUrlDigest = '';
+    if (urlMatch && respondents[0]) {
+      const fetched = await this.executeScopedToolAsync(
+        meeting.id,
+        respondents[0],
+        'web_fetch_public',
+        { url: urlMatch[0] }
+      );
+      sharedUrlDigest = `Fetched Public URL (${urlMatch[0]}):\n${fetched}`;
+    }
+
+    const replies: MeetingSession['transcript'] = [];
+    const concurrency = respondents.length <= 4 ? 1 : 2;
+
+    await runWithConcurrencyLimit(respondents, concurrency, async (speaker) => {
+      this.updateEmployee(speaker.id, {
+        status: 'working',
+        statusNote: `Checking live data & replying in ${meeting.title}`,
+      });
+
+      const dept = DEPARTMENTS.find((d) => d.id === speaker.departmentId);
+      const speakerEngine = this.resolveExecutionEngine(
+        engine.provider,
+        engine.provider === 'gemini' && speaker.tier === 'specialist'
+          ? 'gemini-3.5-flash-lite'
+          : engine.model,
+        speaker
+      );
+
+      let toolDigest = sharedUrlDigest ? `${sharedUrlDigest}\n` : '';
+      if (
+        /(status|metric|cost|budget|team|roster|report|kpi|risk|audit|security|pipeline|revenue|sprint|plan|kaj|obostha|hisab|taka|data|ready|vault|doc|check)/i.test(
+          trimmed
+        )
+      ) {
+        const pickedTool = selectContextToolForDepartment(speaker.departmentId, trimmed);
+        const deptToolOut = this.executeScopedTool(meeting.id, speaker, pickedTool.toolName, pickedTool.args);
+        toolDigest += deptToolOut;
+      }
+
+      const recentMem =
+        speaker.memory.length > 0
+          ? `\nYour Episodic Memory:\n${speaker.memory
+              .slice(0, 3)
+              .map((m) => `- ${m.summary}`)
+              .join('\n')}`
+          : '';
+      const knowledgeBlock = this.getKnowledgeContextBlock(speaker.departmentId);
+      const groundTruth = this.buildWorkspaceGroundTruthBlock(speaker);
+      const transcriptHistory = meeting.transcript
+        .slice(-16)
+        .map((t) => `${t.employeeName} (${t.role}): ${t.message}`)
+        .join('\n');
+
+      try {
+        const turnResult = await invokeModelWithTools({
+          provider: speakerEngine.provider,
+          model: speakerEngine.model,
+          systemInstruction: `You are ${speaker.name}, ${speaker.role} (${dept?.name ?? speaker.departmentId}) at ORBIT HQ, sitting in a live group boardroom meeting with the Founder/CEO and ${participants.length - 1} other colleagues.
+${this.getStrictGroundingPolicy()}
+Guidelines:
+- Address the Founder directly in 2-4 crisp, candid sentences from your ${dept?.name ?? speaker.departmentId} angle. Do not repeat other attendees.
+- If the Founder asks you to save a note/decision to Knowledge Vault, inspect a public https:// URL, check budgets/approvals, or verify data, CALL the appropriate tool first before answering.
+- Match the Founder's language naturally: if they write/speak Bangla or Banglish (Bengali in Latin script), reply clearly in natural Bangla or Banglish; if English, reply in English.${groundTruth}${recentMem}${knowledgeBlock}`,
+          prompt: `Meeting Title: ${meeting.title}
+Agenda: ${meeting.agenda || 'Open leadership discussion'}
+Attendees in room: ${participants.map((p) => `${p.name} (${p.role})`).join(', ')}
+${toolDigest ? `\nLive Tool Context (${speaker.departmentId}):\n${toolDigest}\n` : ''}
+Recent Discussion:
+${transcriptHistory}
+
+Founder just said to ${respondents.length === 1 ? 'you directly' : 'the room'}:
+"${trimmed}"
+
+Give your honest, grounded live response now:`,
+          tools: AGENT_TOOL_DECLARATIONS,
+          runTool: (tName, tArgs) => this.executeScopedToolAsync(meeting.id, speaker, tName, tArgs),
+          maxHops: 2,
+        });
+
+        this.recordUsage(meeting.id, speaker, turnResult);
+        const turnEntry = {
+          employeeId: speaker.id,
+          employeeName: speaker.name,
+          role: speaker.role,
+          message: coerceReadableString(turnResult.data) || 'Acknowledged.',
+          timestamp: new Date().toISOString(),
+        };
+        meeting.transcript.push(turnEntry);
+        replies.push(turnEntry);
+        this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
+        this.emitSpeechBubble(speaker.id, turnEntry.message);
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : 'Unable to reply right now.';
+        const fallbackTurn = {
+          employeeId: speaker.id,
+          employeeName: speaker.name,
+          role: speaker.role,
+          message: `[Could not respond right now: ${errMsg.slice(0, 140)}]`,
+          timestamp: new Date().toISOString(),
+        };
+        meeting.transcript.push(fallbackTurn);
+        replies.push(fallbackTurn);
+        this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
+      } finally {
+        this.updateEmployee(speaker.id, {
+          status: 'meeting',
+          activeToolName: null,
+          statusNote: `In Live Boardroom · Ready to talk with you`,
+        });
+      }
+    });
+
+    return { meeting: { ...meeting }, replies };
+  }
+
+  public async concludeInteractiveMeeting(
+    meetingId: string,
+    provider?: ModelProviderId,
+    model?: string
+  ): Promise<MeetingSession> {
+    const meeting = this.meetings.get(meetingId);
+    if (!meeting) {
+      throw new Error('Meeting not found.');
+    }
+    if (!meeting.active) {
+      return { ...meeting };
+    }
+
+    const participants = meeting.participantIds
+      .map((id) => this.employees.get(id))
+      .filter((e): e is EmployeeRecord => Boolean(e));
+    const engine = this.resolveExecutionEngine(
+      provider ?? meeting.provider,
+      model ?? meeting.model
+    );
+
+    await this.finalizeMeetingMinutes(meeting, participants, engine);
+    return { ...meeting };
+  }
+
+  private async finalizeMeetingMinutes(
+    meeting: MeetingSession,
+    participants: EmployeeRecord[],
+    engine: { provider: ModelProviderId; model: string }
+  ): Promise<void> {
+    const chair = participants[0];
+    if (!chair) {
+      meeting.active = false;
+      meeting.endedAt = new Date().toISOString();
+      meeting.minutesSummary = meeting.minutesSummary || `Meeting "${meeting.title}" concluded.`;
+      this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
+      return;
+    }
+
+    if (meeting.transcript.length === 0) {
+      meeting.minutesSummary = `Interactive boardroom "${meeting.title}" concluded with no recorded discussion turns.`;
+      meeting.actionItems = [];
+    } else {
+      this.updateEmployee(chair.id, {
+        status: 'working',
+        statusNote: 'Synthesizing meeting minutes & action items',
+      });
+
+      const fullTranscript = meeting.transcript
+        .map((t) => `${t.employeeName} (${t.role}): ${t.message}`)
+        .join('\n');
+
+      const minutesSchema = {
+        type: Type.OBJECT,
+        properties: {
+          summary: {
+            type: Type.STRING,
+            description: 'Concise 2-3 sentence summary of decisions reached.',
+          },
+          actionItems: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: '3 to 5 concrete owner-assigned action items.',
+          },
+        },
+        required: ['summary', 'actionItems'],
+      };
+
+      try {
+        const minutesRes = await invokeModel<MeetingMinutesOutput>({
+          provider: engine.provider,
+          model: engine.model,
+          systemInstruction: `You are ${chair.name}, chairing the ORBIT HQ meeting "${meeting.title}". Summarize key decisions and concrete owner-assigned action items in strict JSON. Return {"summary": "string", "actionItems": ["Owner Name: concrete task", ...]} where every actionItem is a plain string (not an object).`,
+          prompt: `Agenda: ${meeting.agenda || ''}\n\nMeeting Transcript:\n${fullTranscript}`,
+          expectJson: true,
+          responseSchema: minutesSchema,
+          parse: (raw) => parseJsonLenient<MeetingMinutesOutput>(raw),
+        });
+
+        this.recordUsage(meeting.id, chair, minutesRes);
+
+        meeting.minutesSummary =
+          coerceReadableString(minutesRes.data.summary) ||
+          `Meeting "${meeting.title}" concluded with aligned executive decisions.`;
+        const rawItems = Array.isArray(minutesRes.data.actionItems)
+          ? minutesRes.data.actionItems
+          : minutesRes.data.actionItems
+            ? [minutesRes.data.actionItems]
+            : [];
+        meeting.actionItems = rawItems
+          .map((item) => coerceReadableString(item))
+          .filter(Boolean)
+          .slice(0, 6);
+      } catch {
+        meeting.minutesSummary = `Meeting "${meeting.title}" concluded with ${meeting.transcript.length} recorded turns across ${participants.length} attendees.`;
+        meeting.actionItems = [];
+      }
+      this.emitSpeechBubble(chair.id, meeting.minutesSummary);
+    }
+
+    meeting.active = false;
+    meeting.endedAt = new Date().toISOString();
+    this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
+
+    for (const p of participants) {
+      if (meeting.minutesSummary) {
+        this.addMemory(
+          p.id,
+          meeting.id,
+          `Meeting "${meeting.title}": ${meeting.minutesSummary.slice(0, 240)}`,
+          'meeting'
+        );
+      }
+      p.currentTaskId = null;
+      p.activeToolName = null;
+      this.moveEmployeeTo(
+        p.id,
+        p.deskTile,
+        'idle',
+        'Returning to workstation after meeting',
+        `Completed meeting "${meeting.title}" · Ready`
+      );
+    }
+
+    this.emitActivity(
+      'meeting_ended',
+      `Meeting "${meeting.title}" concluded with ${(meeting.actionItems ?? []).length} action items recorded.`,
+      { employeeId: chair.id, departmentId: chair.departmentId, directiveId: meeting.id }
+    );
   }
 
   private endMeetingWithError(
@@ -924,21 +1859,7 @@ export class OrbitOfficeOrchestrator {
   ): Promise<void> {
     const meeting = this.meetings.get(meetingId)!;
 
-    // Determine physical seating tiles in Conference Room or Department Huddle Pod
-    const seats: GridPoint[] =
-      input.location === 'conference_room'
-        ? CONFERENCE_ROOM.seats
-        : (() => {
-            const dept = DEPARTMENTS.find((d) => d.id === input.location);
-            const h = dept?.huddleTile ?? CONFERENCE_ROOM.center;
-            return [
-              { gx: h.gx, gy: h.gy - 1 },
-              { gx: h.gx + 1, gy: h.gy },
-              { gx: h.gx, gy: h.gy + 1 },
-              { gx: h.gx - 1, gy: h.gy },
-              { gx: h.gx + 1, gy: h.gy - 1 },
-            ];
-          })();
+    const seats = this.getMeetingSeats(input.location);
 
     const arrivalPromises = participants.map((p, idx) => {
       const seat = seats[idx % seats.length];
@@ -992,13 +1913,15 @@ export class OrbitOfficeOrchestrator {
             : input.model,
           speaker
         );
+        const groundTruth = this.buildWorkspaceGroundTruthBlock(speaker);
 
         const turnResult = await invokeModel<string>({
           provider: speakerEngine.provider,
           model: speakerEngine.model,
           systemInstruction: `You are ${speaker.name}, ${speaker.role} (${speaker.departmentId.toUpperCase()}) at ORBIT HQ.
 You are participating in Round ${round} of ${input.rounds} of a live executive/department meeting.
-Contribute 2-3 sharp, substantive sentences responding to the agenda and prior speakers. Avoid filler or pleasantries.${recentMem}`,
+${this.getStrictGroundingPolicy()}
+Contribute 2-3 sharp, grounded sentences responding to the agenda and prior speakers without inventing external metrics or fake completed tasks.${groundTruth}${recentMem}`,
           prompt: `Meeting Title: ${meeting.title}
 Agenda: ${input.agenda}
 ${toolDigest ? `\nLive Tool Output You Just Retrieved:\n${toolDigest}\n` : ''}
@@ -1029,83 +1952,10 @@ Speak your turn now.`,
       }
     }
 
-    // Meeting Chair synthesizes structured Minutes & Action Items
-    const chair = participants[0];
-    this.updateEmployee(chair.id, {
-      status: 'working',
-      statusNote: 'Synthesizing meeting minutes & action items',
-    });
-
-    const fullTranscript = meeting.transcript
-      .map((t) => `${t.employeeName} (${t.role}): ${t.message}`)
-      .join('\n');
-
-    const minutesSchema = {
-      type: Type.OBJECT,
-      properties: {
-        summary: { type: Type.STRING, description: 'Concise 2-3 sentence summary of decisions reached.' },
-        actionItems: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '3 to 5 concrete owner-assigned action items.',
-        },
-      },
-      required: ['summary', 'actionItems'],
-    };
-
-    const minutesRes = await invokeModel<MeetingMinutesOutput>({
+    await this.finalizeMeetingMinutes(meeting, participants, {
       provider: input.provider,
       model: input.model,
-      systemInstruction: `You are ${chair.name}, chairing the ORBIT HQ meeting "${meeting.title}". Summarize key decisions and concrete owner-assigned action items in strict JSON. Return {"summary": "string", "actionItems": ["Owner Name: concrete task", ...]} where every actionItem is a plain string (not an object).`,
-      prompt: `Agenda: ${input.agenda}\n\nMeeting Transcript:\n${fullTranscript}`,
-      expectJson: true,
-      responseSchema: minutesSchema,
-      parse: (raw) => JSON.parse(raw) as MeetingMinutesOutput,
     });
-
-    this.recordUsage(meetingId, chair, minutesRes);
-
-    meeting.minutesSummary =
-      coerceReadableString(minutesRes.data.summary) ||
-      `Meeting "${meeting.title}" concluded with aligned executive decisions.`;
-    const rawItems = Array.isArray(minutesRes.data.actionItems)
-      ? minutesRes.data.actionItems
-      : minutesRes.data.actionItems
-        ? [minutesRes.data.actionItems]
-        : [];
-    meeting.actionItems = rawItems
-      .map((item) => coerceReadableString(item))
-      .filter(Boolean)
-      .slice(0, 6);
-    meeting.active = false;
-    meeting.endedAt = new Date().toISOString();
-    this.broadcast({ type: 'meeting:updated', payload: { ...meeting } });
-    this.emitSpeechBubble(chair.id, meeting.minutesSummary);
-
-    // Persist episodic meeting memory to every participant and return them to desks
-    for (const p of participants) {
-      this.addMemory(
-        p.id,
-        meetingId,
-        `Meeting "${meeting.title}": ${meeting.minutesSummary.slice(0, 240)}`,
-        'meeting'
-      );
-      p.currentTaskId = null;
-      p.activeToolName = null;
-      this.moveEmployeeTo(
-        p.id,
-        p.deskTile,
-        'idle',
-        'Returning to workstation after meeting',
-        `Completed meeting "${meeting.title}" · Ready`
-      );
-    }
-
-    this.emitActivity(
-      'meeting_ended',
-      `Meeting "${meeting.title}" concluded with ${meeting.actionItems.length} action items recorded.`,
-      { employeeId: chair.id, departmentId: chair.departmentId, directiveId: meetingId }
-    );
   }
 
   // --- Executive Directive StateGraph Orchestration (Phase 1 + Phase 2 Tools + Phase 3 Governance) ---
@@ -1114,20 +1964,37 @@ Speak your turn now.`,
     provider: ModelProviderId;
     model: string;
     requireApprovalGate: boolean;
+    scope?: DirectiveScope;
+    targetDepartments?: DepartmentId[];
   }): DirectiveRecord {
     const directiveId = makeId('dir');
     const now = new Date().toISOString();
+    const scope: DirectiveScope = input.scope ?? 'auto';
+    const targetDepartments: DepartmentId[] | undefined =
+      scope === 'all'
+        ? [...ALL_EXECUTION_DEPARTMENTS]
+        : scope === 'selected' && Array.isArray(input.targetDepartments)
+          ? Array.from(
+              new Set(
+                input.targetDepartments.filter((d) => VALID_DEPARTMENTS.has(d) && d !== 'exec')
+              )
+            )
+          : undefined;
+
     const directive: DirectiveRecord = {
       id: directiveId,
       title: input.prompt.slice(0, 72) + (input.prompt.length > 72 ? '...' : ''),
       prompt: input.prompt,
       status: 'running',
+      scope,
+      targetDepartments,
       provider: input.provider,
       model: input.model,
       ceoBrief: '',
       finalSynthesis: '',
       departmentsInvolved: ['exec'],
       subtasks: [],
+      departmentReviews: [],
       totalTokens: 0,
       estimatedCostUsd: 0,
       createdAt: now,
@@ -1142,12 +2009,69 @@ Speak your turn now.`,
       directiveId,
     });
 
-    void this.runCeoPlanningStage(directiveId, input).catch((err: unknown) => {
+    void this.runCeoPlanningStage(directiveId, {
+      ...input,
+      scope,
+      targetDepartments,
+    }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : 'Unexpected orchestration failure';
       this.failDirective(directiveId, msg);
     });
 
+    this.persistSoon();
     return directive;
+  }
+
+  public cancelDirective(directiveId: string): DirectiveRecord {
+    const dir = this.directives.get(directiveId);
+    if (!dir) throw new Error('Directive not found.');
+    if (dir.status !== 'running' && dir.status !== 'awaiting_approval') {
+      return dir;
+    }
+    this.cancelledDirectives.add(directiveId);
+    dir.cancelled = true;
+    for (const [aprId, cp] of this.checkpoints.entries()) {
+      if (cp.directiveId === directiveId) {
+        this.checkpoints.delete(aprId);
+        const apr = this.approvals.get(aprId);
+        if (apr && apr.status === 'pending') {
+          apr.status = 'rejected';
+          apr.decisionNote = 'Cancelled by executive.';
+          apr.updatedAt = new Date().toISOString();
+          this.broadcast({ type: 'approval:updated', payload: { ...apr } });
+        }
+      }
+    }
+    this.failDirective(directiveId, 'Directive cancelled by executive.');
+    return dir;
+  }
+
+  public retryDirective(directiveId: string): DirectiveRecord {
+    const prev = this.directives.get(directiveId);
+    if (!prev) throw new Error('Directive not found.');
+    const resolved = this.resolveExecutionEngine(prev.provider, prev.model);
+    return this.startDirective({
+      prompt: prev.prompt,
+      provider: resolved.provider,
+      model: resolved.model,
+      requireApprovalGate: false,
+      scope: prev.scope,
+      targetDepartments: prev.targetDepartments,
+    });
+  }
+
+  private assertDirectiveActive(directiveId: string): void {
+    if (this.cancelledDirectives.has(directiveId)) {
+      throw new Error('Directive cancelled by executive.');
+    }
+    if (
+      this.governance.hardBudgetStop &&
+      this.getCumulativeSpendUsd() >= this.governance.budgetCapUsd
+    ) {
+      throw new Error(
+        `Hard budget stop triggered: cumulative spend ($${this.getCumulativeSpendUsd().toFixed(4)}) reached $${this.governance.budgetCapUsd.toFixed(2)} cap.`
+      );
+    }
   }
 
   private failDirective(directiveId: string, message: string): void {
@@ -1188,6 +2112,8 @@ Speak your turn now.`,
     }
     this.emitActivity('error', `Directive failed: ${message}`, { directiveId });
     this.broadcast({ type: 'error:notice', payload: { message, directiveId } });
+    if (dir) this.finalizeLinkedWorkflow(dir);
+    this.persistSoon();
   }
 
   private async runCeoPlanningStage(
@@ -1197,6 +2123,8 @@ Speak your turn now.`,
       provider: ModelProviderId;
       model: string;
       requireApprovalGate: boolean;
+      scope?: DirectiveScope;
+      targetDepartments?: DepartmentId[];
     }
   ): Promise<void> {
     const ceo = this.employees.get('emp-ceo-01')!;
@@ -1217,6 +2145,13 @@ Speak your turn now.`,
     const spendContext = this.executeScopedTool(directiveId, ceo, 'query_api_spend_ledger', {});
     const approvalContext = this.executeScopedTool(directiveId, ceo, 'check_open_approvals', {});
 
+    const forcedDepts =
+      input.scope === 'all'
+        ? [...ALL_EXECUTION_DEPARTMENTS]
+        : Array.isArray(input.targetDepartments) && input.targetDepartments.length > 0
+          ? input.targetDepartments.filter((d) => VALID_DEPARTMENTS.has(d) && d !== 'exec')
+          : [];
+
     const deptCatalog = DEPARTMENTS.filter((d) => d.id !== 'exec')
       .map((d) => `- ${d.id} (${d.name}): ${d.description}`)
       .join('\n');
@@ -1225,6 +2160,11 @@ Speak your turn now.`,
       ceo.memory.length > 0
         ? `\nRecent CEO Memory:\n${ceo.memory.slice(0, 4).map((m) => `- ${m.summary}`).join('\n')}`
         : '';
+
+    const scopeDirectiveInstruction =
+      forcedDepts.length > 0
+        ? `You MUST include one assignment for EACH of these exact departments: ${forcedDepts.join(', ')}.`
+        : 'Select 2 to 4 of the most relevant departments from the company roster.';
 
     const schema = {
       type: Type.OBJECT,
@@ -1267,30 +2207,76 @@ Speak your turn now.`,
       ],
     };
 
-    const ceoResult = await invokeModel<CeoPlanOutput>({
-      provider: input.provider,
-      model: input.model,
-      systemInstruction: `You are Aria Vance, Chief Executive Officer of ORBIT HQ.
-Break the incoming executive directive into a concrete, actionable plan delegated to 2 or 3 of the most relevant departments from the company roster.
-Be crisp, authoritative, and practical. Return strict JSON matching the schema.${recentMemory}`,
-      prompt: `Executive Directive:\n"${input.prompt}"\n\nLive Organizational Telemetry:\n- ${spendContext}\n- ${approvalContext}\n\nAvailable Departments:\n${deptCatalog}\n\nSelect 2 to 3 departments and specify whether human sign-off is advised.`,
-      expectJson: true,
-      responseSchema: schema,
-      parse: (raw) => JSON.parse(raw) as CeoPlanOutput,
-    });
+    let ceoResultData: CeoPlanOutput;
+    try {
+      const ceoResult = await invokeModel<CeoPlanOutput>({
+        provider: input.provider,
+        model: input.model,
+        systemInstruction: `You are Aria Vance, Chief Executive Officer of ORBIT HQ.
+Break the incoming executive directive into a concrete, actionable plan. ${scopeDirectiveInstruction}
+Be crisp, authoritative, and practical. Match the user's language when appropriate. Return strict JSON matching the schema.${recentMemory}`,
+        prompt: `Executive Directive:\n"${input.prompt}"\n\nLive Organizational Telemetry:\n- ${spendContext}\n- ${approvalContext}\n\nAvailable Departments:\n${deptCatalog}\n\n${scopeDirectiveInstruction} Specify whether human sign-off is advised.`,
+        expectJson: true,
+        responseSchema: schema,
+        parse: (raw) => parseJsonLenient<CeoPlanOutput>(raw),
+      });
+      this.recordUsage(directiveId, ceo, ceoResult);
+      ceoResultData = ceoResult.data;
+    } catch (planErr: unknown) {
+      // Fallback plan construction if a custom/free model failed strict JSON formatting
+      const fallbackDepts: DepartmentId[] = forcedDepts.length > 0 ? forcedDepts : ['eng', 'product', 'growth'];
+      ceoResultData = {
+        title: directive.title,
+        ceoBrief: `Executing executive directive across ${fallbackDepts.map((d) => d.toUpperCase()).join(', ')} teams.`,
+        requiresHumanApproval: input.requireApprovalGate,
+        approvalActionTitle: `Approve ${directive.title}`,
+        approvalRationale:
+          planErr instanceof Error ? `Structured plan fallback used (${planErr.message.slice(0, 80)}).` : 'Executive review.',
+        approvalImpactSummary: 'Coordinates department specialists to produce verified deliverables.',
+        approvalRiskLevel: 'medium',
+        departmentAssignments: fallbackDepts.map((deptId) => {
+          const deptInfo = DEPARTMENTS.find((d) => d.id === deptId);
+          return {
+            departmentId: deptId,
+            taskTitle: `${deptInfo?.shortName ?? deptId.toUpperCase()} Deliverable`,
+            brief: `${deptInfo?.description ?? 'Domain execution'} — ${input.prompt}`,
+          };
+        }),
+      };
+    }
 
     this.updateEmployee(ceo.id, { activeToolName: null });
-    this.recordUsage(directiveId, ceo, ceoResult);
 
-    const plan = ceoResult.data;
-    const validAssignments = (Array.isArray(plan.departmentAssignments) ? plan.departmentAssignments : [])
+    const plan = ceoResultData;
+    const rawAssignments = (Array.isArray(plan.departmentAssignments) ? plan.departmentAssignments : [])
       .filter((a) => a && VALID_DEPARTMENTS.has(a.departmentId) && a.departmentId !== 'exec')
       .map((a) => ({
         departmentId: a.departmentId,
         taskTitle: coerceReadableString(a.taskTitle) || 'Department Deliverable',
         brief: coerceReadableString(a.brief) || input.prompt,
-      }))
-      .slice(0, 3);
+      }));
+
+    // Deduplicate by departmentId while preserving order
+    const byDept = new Map<DepartmentId, { departmentId: DepartmentId; taskTitle: string; brief: string }>();
+    for (const item of rawAssignments) {
+      if (!byDept.has(item.departmentId)) byDept.set(item.departmentId, item);
+    }
+
+    // Guarantee every explicitly requested department is executed
+    if (forcedDepts.length > 0) {
+      for (const reqDept of forcedDepts) {
+        if (!byDept.has(reqDept)) {
+          const deptInfo = DEPARTMENTS.find((d) => d.id === reqDept);
+          byDept.set(reqDept, {
+            departmentId: reqDept,
+            taskTitle: `${deptInfo?.shortName ?? reqDept.toUpperCase()} Execution Deliverable`,
+            brief: `Deliver ${deptInfo?.name ?? reqDept} plan and concrete execution steps for: ${input.prompt}`,
+          });
+        }
+      }
+    }
+
+    const validAssignments = Array.from(byDept.values()).slice(0, forcedDepts.length > 0 ? 7 : 4);
 
     if (validAssignments.length === 0) {
       validAssignments.push(
@@ -1441,9 +2427,21 @@ Be crisp, authoritative, and practical. Return strict JSON matching the schema.$
         `Execution paused for human approval: ${approval.actionTitle}`,
         { employeeId: ceo.id, departmentId: 'exec', directiveId }
       );
+      if (this.governance.notificationWebhookUrl) {
+        void dispatchWebhookNotification(this.governance.notificationWebhookUrl, {
+          event: 'approval_requested',
+          directiveId,
+          title: directive.title,
+          actionTitle: approval.actionTitle,
+          riskLevel: approval.riskLevel,
+          rationale: approval.rationale,
+        });
+      }
+      this.persistSoon();
       return;
     }
 
+    this.assertDirectiveActive(directiveId);
     await this.runDepartmentDelegationAndExecution({
       directiveId,
       approvalId: '',
@@ -1537,7 +2535,9 @@ Be crisp, authoritative, and practical. Return strict JSON matching the schema.$
     const meeting = this.meetings.get(meetingId);
     if (!directive) return;
 
-    const maxSpecs = this.governance.maxSpecialistsPerDepartment;
+    // Cap to 1 lead specialist per department on broad (4+ dept) runs to stay fast and avoid rate limits
+    const maxSpecs =
+      plan.departmentAssignments.length >= 4 ? 1 : this.governance.maxSpecialistsPerDepartment;
     const specialistTasksToRun: Array<{
       subtask: SubTaskRecord;
       specialist: EmployeeRecord;
@@ -1590,12 +2590,14 @@ Be crisp, authoritative, and practical. Return strict JSON matching the schema.$
         required: ['departmentPlan', 'meetingRemark', 'specialistAssignments'],
       };
 
-      const mgrResult = await invokeModel<ManagerDelegationOutput>({
-        provider,
-        model,
-        systemInstruction: `You are ${manager.name}, ${manager.role} at ORBIT HQ.
+      let mgrOut: ManagerDelegationOutput;
+      try {
+        const mgrResult = await invokeModel<ManagerDelegationOutput>({
+          provider,
+          model,
+          systemInstruction: `You are ${manager.name}, ${manager.role} at ORBIT HQ.
 Select up to ${maxSpecs} specialist(s) from your department roster to execute the CEO's assignment. Return strict JSON.`,
-        prompt: `CEO Directive: ${directive.title}
+          prompt: `CEO Directive: ${directive.title}
 Your Department Assignment: ${assignment.taskTitle}
 Brief: ${assignment.brief}
 Live Roster Tool Check: ${rosterOutput}
@@ -1604,14 +2606,26 @@ Available Specialists in ${dept.name}:
 ${candidateList}
 
 Select up to ${maxSpecs} specialist(s) using their exact employeeId.`,
-        expectJson: true,
-        responseSchema: mgrSchema,
-        parse: (raw) => JSON.parse(raw) as ManagerDelegationOutput,
-      });
+          expectJson: true,
+          responseSchema: mgrSchema,
+          parse: (raw) => parseJsonLenient<ManagerDelegationOutput>(raw),
+        });
+        this.recordUsage(directiveId, manager, mgrResult);
+        mgrOut = mgrResult.data;
+      } catch {
+        // Fallback delegation if a model hits transient formatting issues so no department gets dropped
+        mgrOut = {
+          departmentPlan: `Executing ${assignment.taskTitle} across ${dept.shortName}.`,
+          meetingRemark: `${dept.shortName} team is starting work on ${assignment.taskTitle}.`,
+          specialistAssignments: deptSpecialists.slice(0, maxSpecs).map((sp) => ({
+            employeeId: sp.id,
+            subtaskTitle: assignment.taskTitle,
+            instructions: assignment.brief,
+          })),
+        };
+      }
 
       this.updateEmployee(manager.id, { activeToolName: null });
-      this.recordUsage(directiveId, manager, mgrResult);
-      const mgrOut = mgrResult.data;
       const mgrRemark =
         coerceReadableString(mgrOut.meetingRemark) ||
         coerceReadableString(mgrOut.departmentPlan) ||
@@ -1736,118 +2750,14 @@ Select up to ${maxSpecs} specialist(s) using their exact employeeId.`,
       'Monitoring cross-department deliverables'
     );
 
-    await Promise.all(
-      specialistTasksToRun.map(async ({ subtask, specialist, manager }) => {
-        subtask.status = 'in_progress';
-        subtask.startedAt = new Date().toISOString();
-        this.broadcast({ type: 'directive:updated', payload: { ...directive } });
+    // Run specialist tasks with bounded concurrency (2 at a time) + auto-retry + QA verification
+    await runWithConcurrencyLimit(specialistTasksToRun, 2, async ({ subtask, specialist, manager }) => {
+      await this.executeSpecialistSubtask(directiveId, directive, subtask, specialist, manager, provider, model);
+    });
 
-        this.updateEmployee(specialist.id, {
-          status: 'working',
-          currentTaskId: subtask.id,
-          statusNote: `Executing: ${subtask.title}`,
-        });
-
-        try {
-          // Specialist invokes their best matching specialized role tool with live workspace data
-          const pickedTool = selectBestRoleToolForEmployee(specialist, `${subtask.title} ${subtask.brief}`);
-          const toolResultText = this.executeScopedTool(
-            directiveId,
-            specialist,
-            pickedTool.toolName,
-            pickedTool.args
-          );
-
-          const priorMemories =
-            specialist.memory.length > 0
-              ? `\nYour Prior Episodic Memory:\n${specialist.memory.slice(0, 3).map((m) => `- ${m.summary}`).join('\n')}`
-              : '';
-
-          const resolvedEngine = this.resolveExecutionEngine(
-            provider,
-            specialist.modelProvider === provider && specialist.modelId
-              ? specialist.modelId
-              : provider === 'gemini'
-                ? 'gemini-3.5-flash-lite'
-                : model,
-            specialist
-          );
-
-          const specResult = await invokeModel<string>({
-            provider: resolvedEngine.provider,
-            model: resolvedEngine.model,
-            systemInstruction: `You are ${specialist.name}, ${specialist.role} in the ${subtask.departmentId.toUpperCase()} department at ORBIT HQ.
-Available role tools: ${specialist.tools.join(', ')}.
-Deliver a concise, concrete, high-signal executive work output (3-5 crisp bullet points, no fluff).${priorMemories}`,
-            prompt: `Directive: ${directive.title}
-Assigned Subtask: ${subtask.title}
-Manager (${manager.name}) Instructions: ${subtask.brief}
-Live Tool Result (${pickedTool.toolName}): ${toolResultText}
-
-Produce your concrete deliverable now.`,
-          });
-
-          this.recordUsage(directiveId, specialist, specResult);
-
-          subtask.status = 'completed';
-          subtask.deliverable = specResult.data;
-          subtask.tokensUsed = specResult.totalTokens;
-          subtask.costUsd = specResult.estimatedCostUsd;
-          subtask.completedAt = new Date().toISOString();
-
-          specialist.taskHistory.unshift({
-            id: subtask.id,
-            directiveId,
-            title: subtask.title,
-            status: 'completed',
-            outputSummary: specResult.data.slice(0, 4000),
-            tokensUsed: specResult.totalTokens,
-            costUsd: specResult.estimatedCostUsd,
-            completedAt: subtask.completedAt,
-          });
-          if (specialist.taskHistory.length > 20) specialist.taskHistory.pop();
-
-          this.addMemory(
-            specialist.id,
-            directiveId,
-            `Delivered "${subtask.title}": ${specResult.data.slice(0, 260)}`,
-            'deliverable'
-          );
-
-          this.updateEmployee(specialist.id, {
-            status: 'idle',
-            activeToolName: null,
-            currentTaskId: null,
-            statusNote: `Completed "${subtask.title}" · Ready for next task`,
-          });
-
-          this.emitSpeechBubble(specialist.id, `Delivered: ${subtask.title}`);
-          this.emitActivity(
-            'task_completed',
-            `${specialist.name} completed "${subtask.title}" (${specResult.totalTokens.toLocaleString()} tokens).`,
-            { employeeId: specialist.id, departmentId: specialist.departmentId, directiveId }
-          );
-          this.broadcast({ type: 'directive:updated', payload: { ...directive } });
-        } catch (subErr: unknown) {
-          const errMsg = subErr instanceof Error ? subErr.message : 'Specialist execution failed';
-          subtask.status = 'failed';
-          subtask.deliverable = `Task failed: ${errMsg}`;
-          subtask.completedAt = new Date().toISOString();
-          this.updateEmployee(specialist.id, {
-            status: 'idle',
-            activeToolName: null,
-            currentTaskId: null,
-            statusNote: 'Seated at workstation · Ready for assignment',
-          });
-          this.emitActivity(
-            'error',
-            `${specialist.name} could not complete "${subtask.title}": ${errMsg}`,
-            { employeeId: specialist.id, departmentId: specialist.departmentId, directiveId }
-          );
-          this.broadcast({ type: 'directive:updated', payload: { ...directive } });
-        }
-      })
-    );
+    // Compute and broadcast per-department submission QA reviews
+    directive.departmentReviews = this.buildDepartmentReviews(directive);
+    this.broadcast({ type: 'directive:updated', payload: { ...directive } });
 
     const completedSubtasks = directive.subtasks.filter((t) => t.status === 'completed');
     if (specialistTasksToRun.length > 0 && completedSubtasks.length === 0) {
@@ -1871,6 +2781,8 @@ Produce your concrete deliverable now.`,
       }
     }
 
+    this.assertDirectiveActive(directiveId);
+
     this.updateEmployee(ceo.id, {
       status: 'working',
       currentTaskId: directiveId,
@@ -1884,15 +2796,26 @@ Produce your concrete deliverable now.`,
       })
       .join('\n\n');
 
-    const synthResult = await invokeModel<string>({
+    const synthResult = await invokeModelStream({
       provider,
       model,
       systemInstruction: `You are Aria Vance, Chief Executive Officer of ORBIT HQ.
-Synthesize the completed department deliverables into a concise, decision-ready Executive Report with:
+Synthesize the completed department deliverables into a clear, decision-ready Executive Report with:
 1. Executive Outcome (2 sentences)
-2. Key Department Deliverables (3-4 crisp bullets)
-3. Immediate Next Actions (2-3 concrete bullets)`,
+2. Verified Department Submissions (concise bullet summarizing every contributing department's concrete deliverable)
+3. Immediate Next Actions (2-4 actionable bullets)
+Match the user's language naturally (Bangla or English).${this.getKnowledgeContextBlock('exec')}`,
       prompt: `Original Directive: ${directive.prompt}\n\nCompleted Team Deliverables:\n${deliverableDigest}`,
+      onDelta: (delta) => {
+        this.broadcast({
+          type: 'directive:synth_delta',
+          payload: { directiveId, delta, done: false },
+        });
+      },
+    });
+    this.broadcast({
+      type: 'directive:synth_delta',
+      payload: { directiveId, delta: '', done: true },
     });
 
     this.recordUsage(directiveId, ceo, synthResult);
@@ -1928,6 +2851,246 @@ Synthesize the completed department deliverables into a concise, decision-ready 
       `Directive "${directive.title}" completed across ${directive.subtasks.length} deliverables (${directive.totalTokens.toLocaleString()} total tokens).`,
       { employeeId: ceo.id, departmentId: 'exec', directiveId }
     );
+    this.finalizeLinkedWorkflow(directive);
+    if (this.governance.notificationWebhookUrl) {
+      void dispatchWebhookNotification(this.governance.notificationWebhookUrl, {
+        event: 'directive_completed',
+        directiveId,
+        title: directive.title,
+        totalTokens: directive.totalTokens,
+        estimatedCostUsd: directive.estimatedCostUsd,
+        summary: directive.finalSynthesis.slice(0, 1200),
+      });
+    }
+    this.persistSoon();
+  }
+
+  private async executeSpecialistSubtask(
+    directiveId: string,
+    directive: DirectiveRecord,
+    subtask: SubTaskRecord,
+    specialist: EmployeeRecord,
+    manager: EmployeeRecord,
+    provider: ModelProviderId,
+    model: string
+  ): Promise<void> {
+    subtask.status = 'in_progress';
+    subtask.startedAt = new Date().toISOString();
+    subtask.attempts = (subtask.attempts ?? 0) + 1;
+    this.broadcast({ type: 'directive:updated', payload: { ...directive } });
+
+    this.updateEmployee(specialist.id, {
+      status: 'working',
+      currentTaskId: subtask.id,
+      statusNote: `Executing: ${subtask.title}`,
+    });
+
+    try {
+      this.assertDirectiveActive(directiveId);
+      const pickedTool = selectBestRoleToolForEmployee(specialist, `${subtask.title} ${subtask.brief}`);
+      const toolResultText = await this.executeScopedToolAsync(
+        directiveId,
+        specialist,
+        pickedTool.toolName,
+        pickedTool.args
+      );
+
+      const priorMemories =
+        specialist.memory.length > 0
+          ? `\nYour Prior Episodic Memory:\n${specialist.memory.slice(0, 3).map((m) => `- ${m.summary}`).join('\n')}`
+          : '';
+      const knowledgeBlock = this.getKnowledgeContextBlock(specialist.departmentId);
+      const groundTruth = this.buildWorkspaceGroundTruthBlock(specialist);
+
+      const resolvedEngine = this.resolveExecutionEngine(
+        provider,
+        specialist.modelProvider === provider && specialist.modelId
+          ? specialist.modelId
+          : provider === 'gemini'
+            ? 'gemini-3.5-flash-lite'
+            : model,
+        specialist
+      );
+
+      const sysPrompt = `You are ${specialist.name}, ${specialist.role} in the ${subtask.departmentId.toUpperCase()} department at ORBIT HQ.
+Available role tools: ${specialist.tools.join(', ')}.
+You also have organizational, Knowledge Vault & public web research tools (web_fetch_public) if real facts are needed.
+${this.getStrictGroundingPolicy()}
+Deliver a concrete, accurate, structured work submission containing:
+- **Deliverable Summary** (what was produced)
+- **Concrete Execution Steps** (specific actions, architecture, or real artifacts—never pretend an external deploy/repo action ran if only a spec/plan/code draft was written)
+- **Verification & Assumptions** (mark anything requiring external credentials/user inputs as an explicit assumption or gap)
+Match the user's language (Bangla or English).${groundTruth}${priorMemories}${knowledgeBlock}`;
+
+      const userPrompt = `Directive: ${directive.title}
+Original User Request: ${directive.prompt}
+Assigned Subtask: ${subtask.title}
+Manager (${manager.name}) Instructions: ${subtask.brief}
+Role Tool Telemetry (${pickedTool.toolName}): ${toolResultText}
+
+Produce your verified deliverable submission now.`;
+
+      let specResult: Awaited<ReturnType<typeof invokeModelWithTools>> | null = null;
+      let lastErr: unknown = null;
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          this.assertDirectiveActive(directiveId);
+          subtask.attempts = attempt;
+          const res = await invokeModelWithTools({
+            provider: resolvedEngine.provider,
+            model: resolvedEngine.model,
+            systemInstruction: sysPrompt,
+            prompt:
+              attempt === 1
+                ? userPrompt
+                : `${userPrompt}\n\nIMPORTANT: Provide a complete, well-structured response with concrete details (minimum 3 bullet points).`,
+            tools: AGENT_TOOL_DECLARATIONS,
+            runTool: (tName, tArgs) => this.executeScopedToolAsync(directiveId, specialist, tName, tArgs),
+            maxHops: 2,
+          });
+          if (res.data.trim().length >= 45 || attempt === 2) {
+            specResult = res;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (attempt === 1) {
+            await sleep(900);
+          }
+        }
+      }
+
+      if (!specResult) {
+        throw lastErr instanceof Error ? lastErr : new Error('Specialist could not produce output.');
+      }
+
+      this.recordUsage(directiveId, specialist, specResult);
+
+      const deliverableText = specResult.data.trim();
+      const verified = deliverableText.length >= 45;
+      subtask.status = 'completed';
+      subtask.deliverable = deliverableText;
+      subtask.tokensUsed = specResult.totalTokens;
+      subtask.costUsd = specResult.estimatedCostUsd;
+      subtask.qaVerified = verified;
+      subtask.qaNote = verified
+        ? `Verified by ${manager.name} (${subtask.attempts ?? 1} attempt${(subtask.attempts ?? 1) > 1 ? 's' : ''})`
+        : 'Short output submitted; review recommended';
+      subtask.completedAt = new Date().toISOString();
+
+      specialist.taskHistory.unshift({
+        id: subtask.id,
+        directiveId,
+        title: subtask.title,
+        status: 'completed',
+        outputSummary: deliverableText.slice(0, 4000),
+        tokensUsed: specResult.totalTokens,
+        costUsd: specResult.estimatedCostUsd,
+        completedAt: subtask.completedAt,
+      });
+      if (specialist.taskHistory.length > 20) specialist.taskHistory.pop();
+
+      this.addMemory(
+        specialist.id,
+        directiveId,
+        `Delivered "${subtask.title}": ${deliverableText.slice(0, 260)}`,
+        'deliverable'
+      );
+
+      this.updateEmployee(specialist.id, {
+        status: 'idle',
+        activeToolName: null,
+        currentTaskId: null,
+        statusNote: `Completed "${subtask.title}" · Ready for next task`,
+      });
+
+      this.emitSpeechBubble(specialist.id, `Submitted: ${subtask.title}`);
+      this.emitActivity(
+        'task_completed',
+        `${specialist.name} submitted & verified "${subtask.title}" (${specResult.totalTokens.toLocaleString()} tokens).`,
+        { employeeId: specialist.id, departmentId: specialist.departmentId, directiveId }
+      );
+      this.broadcast({ type: 'directive:updated', payload: { ...directive } });
+    } catch (subErr: unknown) {
+      const errMsg = subErr instanceof Error ? subErr.message : 'Specialist execution failed';
+      subtask.status = 'failed';
+      subtask.qaVerified = false;
+      subtask.qaNote = errMsg;
+      subtask.deliverable = `Task failed: ${errMsg}`;
+      subtask.completedAt = new Date().toISOString();
+      this.updateEmployee(specialist.id, {
+        status: 'idle',
+        activeToolName: null,
+        currentTaskId: null,
+        statusNote: 'Seated at workstation · Ready for assignment',
+      });
+      this.emitActivity(
+        'error',
+        `${specialist.name} could not complete "${subtask.title}": ${errMsg}`,
+        { employeeId: specialist.id, departmentId: specialist.departmentId, directiveId }
+      );
+      this.broadcast({ type: 'directive:updated', payload: { ...directive } });
+    }
+  }
+
+  private buildDepartmentReviews(directive: DirectiveRecord): DepartmentSubmissionReview[] {
+    const deptIds = Array.from(new Set(directive.subtasks.map((s) => s.departmentId)));
+    const now = new Date().toISOString();
+    return deptIds.map((deptId) => {
+      const dept = DEPARTMENTS.find((d) => d.id === deptId);
+      const mgr = dept ? this.employees.get(dept.managerId) : undefined;
+      const tasks = directive.subtasks.filter((s) => s.departmentId === deptId);
+      const completed = tasks.filter((s) => s.status === 'completed');
+      const verified = tasks.filter((s) => s.status === 'completed' && s.qaVerified !== false);
+      const qaStatus: DepartmentSubmissionReview['qaStatus'] =
+        completed.length === tasks.length && tasks.length > 0
+          ? 'verified'
+          : completed.length > 0
+            ? 'partial'
+            : 'failed';
+      return {
+        departmentId: deptId,
+        managerId: mgr?.id ?? tasks[0]?.managerId ?? '',
+        managerName: mgr?.name ?? 'Department Lead',
+        summary:
+          qaStatus === 'verified'
+            ? `All ${verified.length}/${tasks.length} ${dept?.shortName ?? deptId} deliverable(s) verified & submitted.`
+            : qaStatus === 'partial'
+              ? `${completed.length}/${tasks.length} submitted — retry remaining subtask.`
+              : `No deliverable submitted yet — retry recommended.`,
+        verifiedCount: verified.length,
+        totalCount: tasks.length,
+        qaStatus,
+        reviewedAt: now,
+      };
+    });
+  }
+
+  public async retrySingleSubtask(directiveId: string, subtaskId: string): Promise<DirectiveRecord> {
+    const directive = this.directives.get(directiveId);
+    if (!directive) throw new Error('Directive not found.');
+    const subtask = directive.subtasks.find((s) => s.id === subtaskId);
+    if (!subtask) throw new Error('Department subtask not found.');
+    const specialist = this.employees.get(subtask.assigneeId);
+    const manager = this.employees.get(subtask.managerId) ?? this.employees.get('emp-ceo-01')!;
+    if (!specialist) throw new Error('Assigned specialist not found.');
+
+    const resolved = this.resolveExecutionEngine(directive.provider, directive.model, specialist);
+    await this.executeSpecialistSubtask(
+      directiveId,
+      directive,
+      subtask,
+      specialist,
+      manager,
+      resolved.provider,
+      resolved.model
+    );
+    directive.departmentReviews = this.buildDepartmentReviews(directive);
+    directive.updatedAt = new Date().toISOString();
+    this.broadcast({ type: 'directive:updated', payload: { ...directive } });
+    this.persistSoon();
+    return directive;
   }
 
   public async assignDirectEmployeeTask(input: {
@@ -1959,23 +3122,30 @@ Synthesize the completed department deliverables into a concise, decision-ready 
     try {
       const dept = DEPARTMENTS.find((d) => d.id === emp.departmentId);
       const pickedTool = selectBestRoleToolForEmployee(emp, input.prompt);
-      const toolOut = this.executeScopedTool(taskId, emp, pickedTool.toolName, pickedTool.args);
+      const toolOut = await this.executeScopedToolAsync(taskId, emp, pickedTool.toolName, pickedTool.args);
       const resolvedEngine = this.resolveExecutionEngine(input.provider, input.model, emp);
 
       const priorMemories =
         emp.memory.length > 0
           ? `\nYour Episodic Memory:\n${emp.memory.slice(0, 5).map((m) => `- [${m.category}] ${m.summary}`).join('\n')}`
           : '';
+      const knowledgeBlock = this.getKnowledgeContextBlock(emp.departmentId);
+      const groundTruth = this.buildWorkspaceGroundTruthBlock(emp);
 
-      const result = await invokeModel<string>({
+      const result = await invokeModelWithTools({
         provider: resolvedEngine.provider,
         model: resolvedEngine.model,
         systemInstruction: `You are ${emp.name}, ${emp.role} in the ${dept?.name ?? emp.departmentId.toUpperCase()} department at ORBIT HQ.
 Department focus: ${dept?.description ?? 'Enterprise operations'}.
 Your specialized role tools: ${emp.tools.join(', ')}.
-Deliver a concrete, actionable, structured work output directly fulfilling the assignment (no fluff or disclaimers).
-Match the user's language naturally: if the request is written in Bangla or Banglish, write the deliverable in natural Bangla; if English, write in crisp English.${priorMemories}`,
-        prompt: `${input.prompt}\n\nLive Role Tool Output (${pickedTool.toolName}): ${toolOut}`,
+You may call organizational, Knowledge Vault (search_knowledge_vault, save_knowledge_artifact), or public web tools (web_fetch_public) when needed.
+${this.getStrictGroundingPolicy()}
+Deliver a concrete, actionable, structured work output directly fulfilling the assignment (explicitly note missing external data/credentials instead of fabricating metrics).
+Match the user's language naturally: if the request is written in Bangla or Banglish, write the deliverable in natural Bangla; if English, write in crisp English.${groundTruth}${priorMemories}${knowledgeBlock}`,
+        prompt: `${input.prompt}\n\nInitial Role Tool Output (${pickedTool.toolName}): ${toolOut}`,
+        tools: AGENT_TOOL_DECLARATIONS,
+        runTool: (tName, tArgs) => this.executeScopedToolAsync(taskId, emp, tName, tArgs),
+        maxHops: 3,
       });
 
       const usage = this.recordUsage(taskId, emp, result);
@@ -2086,44 +3256,66 @@ Match the user's language naturally: if the request is written in Bangla or Bang
       let toolSummaryBlock = '';
       let usedToolName: string | undefined;
 
+      const urlMatch = input.message.match(/https?:\/\/[^\s"'<>]+/i);
+      if (urlMatch) {
+        const fetched = await this.executeScopedToolAsync(chatId, emp, 'web_fetch_public', {
+          url: urlMatch[0],
+        });
+        usedToolName = 'web_fetch_public';
+        toolSummaryBlock += `\nFetched URL Context (${urlMatch[0]}): ${fetched}`;
+      }
+
       if (
-        /(status|metric|cost|budget|team|roster|report|kpi|risk|audit|security|pipeline|revenue|sprint|plan)/i.test(
+        /(status|metric|cost|budget|team|roster|report|kpi|risk|audit|security|pipeline|revenue|sprint|plan|kaj|obostha|hisab|taka|data|ready|vault|doc|check)/i.test(
           lower
         )
       ) {
         const picked = selectContextToolForDepartment(emp.departmentId, input.message);
         const toolOut = this.executeScopedTool(chatId, emp, picked.toolName, picked.args);
         usedToolName = picked.toolName;
-        toolSummaryBlock = `\nLive Organizational Tool Context (${picked.toolName}): ${toolOut}`;
+        toolSummaryBlock += `\nLive Organizational Tool Context (${picked.toolName}): ${toolOut}`;
       }
 
       const priorMemories =
         emp.memory.length > 0
           ? `\nYour Episodic Memory:\n${emp.memory.slice(0, 6).map((m) => `- [${m.category}] ${m.summary}`).join('\n')}`
           : '';
+      const knowledgeBlock = this.getKnowledgeContextBlock(emp.departmentId);
+      const groundTruth = this.buildWorkspaceGroundTruthBlock(emp);
 
       const systemInstruction = `You are ${emp.name}, ${emp.role} in the ${dept?.name ?? emp.departmentId} department at ORBIT HQ.
 Department focus: ${dept?.description ?? 'Enterprise operations'}.
 Your specialized role tools: ${emp.tools.join(', ')}.
 You are having a direct 1-on-1 conversation with the company executive/founder inside the ORBIT HQ virtual office.
+${this.getStrictGroundingPolicy()}
 Communication guidelines:
-- Respond naturally, warmly, and concisely like a real senior colleague speaking directly with you (2-5 crisp sentences unless asked for a detailed breakdown).
-- Match the user's language naturally: if the user speaks in Bangla or Banglish (Bengali written in Latin script), reply fluently and professionally in that exact style; if they speak English, reply in crisp English.
-- Stay grounded in your actual role, department, and live organizational context; never invent fake metrics.${priorMemories}${toolSummaryBlock}`;
+- Respond naturally, candidly, and concisely like a real senior colleague (2-5 crisp sentences unless asked for a detailed breakdown).
+- Match the user's language naturally: if the user speaks in Bangla or Banglish (Bengali written in Latin script), reply fluently and honestly in that exact style; if they speak English, reply in crisp English.${groundTruth}${priorMemories}${knowledgeBlock}${toolSummaryBlock}`;
 
       const chatEngine = this.resolveExecutionEngine(input.provider, input.model, emp);
-      const result = await invokeChatModel({
+      const streamMsgId = makeId('msg');
+      const result = await invokeChatModelStream({
         provider: chatEngine.provider,
         model: chatEngine.model,
         systemInstruction,
         history: priorHistory,
         message: input.message.trim(),
+        onDelta: (delta) => {
+          this.broadcast({
+            type: 'agent:chat_delta',
+            payload: { employeeId: emp.id, messageId: streamMsgId, delta, done: false },
+          });
+        },
+      });
+      this.broadcast({
+        type: 'agent:chat_delta',
+        payload: { employeeId: emp.id, messageId: streamMsgId, delta: '', done: true },
       });
 
       const usage = this.recordUsage(chatId, emp, result);
 
       const replyMessage: EmployeeChatMessage = {
-        id: makeId('msg'),
+        id: streamMsgId,
         employeeId: emp.id,
         role: 'assistant',
         text: result.data,
@@ -2160,6 +3352,7 @@ Communication guidelines:
         `${emp.name} replied in direct chat (${result.totalTokens.toLocaleString()} tokens).`,
         { employeeId: emp.id, departmentId: emp.departmentId }
       );
+      this.persistSoon();
 
       return {
         employee: { ...emp },

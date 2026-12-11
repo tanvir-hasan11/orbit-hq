@@ -33,6 +33,7 @@ interface Office3DCanvasProps {
   speechBubbles: AgentSpeechBubble[];
   conferenceActive: boolean;
   onSelectEmployee: (employeeId: string) => void;
+  onSelectLocation?: (location: DepartmentId | 'conference') => void;
 }
 
 export const Office3DCanvas = forwardRef<Office3DHandle, Office3DCanvasProps>(
@@ -47,6 +48,7 @@ export const Office3DCanvas = forwardRef<Office3DHandle, Office3DCanvasProps>(
       speechBubbles,
       conferenceActive,
       onSelectEmployee,
+      onSelectLocation,
     },
     ref
   ) {
@@ -55,6 +57,8 @@ export const Office3DCanvas = forwardRef<Office3DHandle, Office3DCanvasProps>(
     const ambienceRef = useRef<OfficeAmbienceSynth | null>(null);
     const onSelectRef = useRef(onSelectEmployee);
     onSelectRef.current = onSelectEmployee;
+    const onSelectLocationRef = useRef(onSelectLocation);
+    onSelectLocationRef.current = onSelectLocation;
 
     const [overlayFrame, setOverlayFrame] = useState<Office3DOverlayFrame>({
       bubbles: [],
@@ -69,6 +73,7 @@ export const Office3DCanvas = forwardRef<Office3DHandle, Office3DCanvasProps>(
 
       const engine = new Office3DEngine(mountEl, {
         onSelectEmployee: (id) => onSelectRef.current(id),
+        onSelectLocation: (loc) => onSelectLocationRef.current?.(loc),
         onOverlayFrame: (frame) => setOverlayFrame(frame),
         onContextLostChange: (lost) => setContextLost(lost),
       });
