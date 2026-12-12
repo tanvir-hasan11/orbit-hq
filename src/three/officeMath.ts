@@ -290,8 +290,8 @@ export function getCameraPreset(
       };
     case 'eyelevel':
       return {
-        position: new THREE.Vector3(-12.5, 2.75, 16.5),
-        target: new THREE.Vector3(1.5, 1.65, -14.0),
+        position: new THREE.Vector3(-9.5 * zoomScale, 2.35, 11.2 * zoomScale),
+        target: new THREE.Vector3(0.5, 1.45, -10.5),
       };
     case 'birdseye':
       return {

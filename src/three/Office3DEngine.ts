@@ -111,24 +111,24 @@ interface MoodPalette {
 
 const MOOD_PALETTES: Record<LightingMoodId, MoodPalette> = {
   studio: {
-    bg: 0x1d2b40,
-    fogColor: 0x3b4d66,
-    fogDensity: 0.0028,
-    hemiSky: 0xaac4e8,
-    hemiGround: 0x2d2925,
-    hemiIntensity: 0.62,
-    keyColor: 0xffeccf,
-    keyIntensity: 1.45,
+    bg: 0x1b293e,
+    fogColor: 0x364a66,
+    fogDensity: 0.0024,
+    hemiSky: 0xbcd4f2,
+    hemiGround: 0x352e27,
+    hemiIntensity: 0.72,
+    keyColor: 0xfff0d6,
+    keyIntensity: 1.58,
     keyPos: [30, 38, -28],
-    rimColor: 0x7ba4e0,
-    rimIntensity: 0.36,
+    rimColor: 0x89b3f0,
+    rimIntensity: 0.46,
     boardroomColor: 0xffd18c,
-    boardroomGlow: 1.15,
-    cafeGlow: 0.8,
-    rectIntensity: 0.38,
-    rectColor: 0xffe9c8,
-    bloomStrength: 0.14,
-    exposure: 0.88,
+    boardroomGlow: 1.55,
+    cafeGlow: 1.12,
+    rectIntensity: 0.56,
+    rectColor: 0xffecc9,
+    bloomStrength: 0.16,
+    exposure: 0.98,
   },
   daylight: {
     bg: 0x3c6699,
@@ -374,9 +374,11 @@ export class Office3DEngine {
     if (!this.isSoftwareGl) {
       RectAreaLightUniformsLib.init();
       const areaSpecs: Array<[number, number, number, number, number]> = [
-        [0, 5.2, -16, 12, 2.2], // Executive Suite overhead softbox
-        [0, 5.2, 0, 10, 3.2],   // Central Glass Boardroom canopy
-        [0, 5.2, 16, 12, 2.2],  // South Finance/Sales corridor
+        [0, 5.2, -16, 12, 2.2],  // Executive Suite overhead softbox
+        [0, 5.2, 0, 11, 3.4],    // Central Glass Boardroom canopy
+        [0, 5.2, 16, 12, 2.2],   // South Finance/Sales corridor
+        [-21, 5.2, 0, 10, 2.4],  // West Engineering/AI/Sales wing softbox
+        [21, 5.2, 0, 10, 2.4],   // East Product/Growth/Ops wing softbox
       ];
       for (const [rx, ry, rz, rw, rh] of areaSpecs) {
         const area = new THREE.RectAreaLight(init.rectColor, init.rectIntensity, rw, rh);

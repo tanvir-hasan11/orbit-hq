@@ -167,6 +167,7 @@ function OrbitHqShell() {
   const [autoRotate, setAutoRotate] = useState(false);
   const [ambienceEnabled, setAmbienceEnabled] = useState(false);
   const [dockExpanded, setDockExpanded] = useState(true);
+  const [focusedRoomLoc, setFocusedRoomLoc] = useState<DepartmentId | 'conference' | null>(null);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [toast, setToast] = useState<LiveToast | null>(null);
 
@@ -374,6 +375,7 @@ function OrbitHqShell() {
     focusCamera = false,
     openMobileDrawer = true
   ) => {
+    setFocusedRoomLoc(null);
     setSelectedEmployeeId(employeeId);
     setDrawerMode('employee');
     setActiveTab('office');
@@ -431,6 +433,9 @@ function OrbitHqShell() {
     setMobilePeekEmployeeId(null);
     if (dept === 'overview') {
       setCameraPreset('overview');
+      setFocusedRoomLoc(null);
+    } else {
+      setFocusedRoomLoc(dept);
     }
     window.setTimeout(() => officeRef.current?.focusDepartment(dept), 60);
     if (dept !== 'conference' && dept !== 'overview') {
@@ -1174,6 +1179,36 @@ function OrbitHqShell() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => handleSelectCameraPreset(cameraPreset === 'eyelevel' ? 'overview' : 'eyelevel')}
+                    title="Walk-in Eye Level Camera inside the 3D office"
+                    className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs rounded-md border transition-colors mr-1 whitespace-nowrap ${
+                      cameraPreset === 'eyelevel'
+                        ? 'bg-[#C9A461]/22 text-[#F0D59B] border-[#C9A461]/50 font-medium'
+                        : 'text-zinc-400 hover:text-white border-transparent hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Eye Level</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCycleLightingMood}
+                    title={`Lighting: ${lightingMood} (click to switch)`}
+                    className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white border border-white/[0.08] bg-[#181C25] hover:bg-[#222836] rounded-md transition-colors mr-1 whitespace-nowrap"
+                  >
+                    {lightingMood === 'daylight' ? (
+                      <Sun className="w-3.5 h-3.5 text-[#F3D79A]" />
+                    ) : lightingMood === 'golden' ? (
+                      <Sunrise className="w-3.5 h-3.5 text-[#F59E56]" />
+                    ) : lightingMood === 'midnight' ? (
+                      <Moon className="w-3.5 h-3.5 text-[#7CA2F0]" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-[#C9A461]" />
+                    )}
+                    <span className="capitalize">{lightingMood === 'golden' ? 'Sunset' : lightingMood}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setFollowActive((prev) => !prev)}
                     title="Auto-follow active AI employees"
                     className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs rounded-md border transition-colors mr-1 ${
@@ -1436,6 +1471,36 @@ function OrbitHqShell() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => handleSelectCameraPreset(cameraPreset === 'eyelevel' ? 'overview' : 'eyelevel')}
+                    title="Walk-in Eye Level Camera inside the 3D office"
+                    className={`h-8 px-2.5 inline-flex items-center gap-1.5 text-xs rounded-md border transition-colors mr-1 whitespace-nowrap ${
+                      cameraPreset === 'eyelevel'
+                        ? 'bg-[#C9A461]/22 text-[#F0D59B] border-[#C9A461]/50 font-medium'
+                        : 'text-zinc-400 hover:text-white border-transparent hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>Eye Level</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCycleLightingMood}
+                    title={`Lighting: ${lightingMood} (click to switch)`}
+                    className="h-8 px-2.5 inline-flex items-center gap-1.5 text-xs text-zinc-300 hover:text-white border border-white/[0.08] bg-[#181C25] hover:bg-[#222836] rounded-md transition-colors mr-1 whitespace-nowrap"
+                  >
+                    {lightingMood === 'daylight' ? (
+                      <Sun className="w-3.5 h-3.5 text-[#F3D79A]" />
+                    ) : lightingMood === 'golden' ? (
+                      <Sunrise className="w-3.5 h-3.5 text-[#F59E56]" />
+                    ) : lightingMood === 'midnight' ? (
+                      <Moon className="w-3.5 h-3.5 text-[#7CA2F0]" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5 text-[#C9A461]" />
+                    )}
+                    <span className="capitalize">{lightingMood === 'golden' ? 'Sunset' : lightingMood}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setFollowActive((prev) => !prev)}
                     aria-label="Toggle auto-follow active agent"
                     className={`w-11 h-11 rounded-xl border flex items-center justify-center active:scale-95 transition-all shadow-lg shadow-black/60 ${
@@ -1566,6 +1631,133 @@ function OrbitHqShell() {
                     )}
                   </AnimatePresence>
                 </div>
+
+                {/* Interactive 3D Room Quick-Action Card (Shows on clicking Boardroom or any Department Sign) */}
+                <AnimatePresence>
+                  {focusedRoomLoc && !peekEmployee && (
+                    <motion.div
+                      key={focusedRoomLoc}
+                      initial={{ opacity: 0, y: 12, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 8, scale: 0.97 }}
+                      transition={{ duration: 0.16 }}
+                      className="absolute bottom-[74px] lg:bottom-24 left-3 right-3 sm:left-auto sm:right-4 sm:w-[330px] z-20"
+                    >
+                      {(() => {
+                        if (focusedRoomLoc === 'conference') {
+                          return (
+                            <div className="bg-[#12161F]/96 border border-[#C9A461]/40 rounded-2xl p-3.5 shadow-2xl shadow-black/80 space-y-2.5">
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <p className="text-[11px] font-mono uppercase tracking-wider text-[#E8D2A3]">
+                                    Central Glass Chamber
+                                  </p>
+                                  <p className="font-display text-sm font-semibold text-white">
+                                    Executive Boardroom
+                                  </p>
+                                  <p className="text-xs text-zinc-400">
+                                    {conferenceActive
+                                      ? 'Meeting currently in progress'
+                                      : '10 seats ready · Call up to all 8 Dept Leads'}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setFocusedRoomLoc(null)}
+                                  aria-label="Close room card"
+                                  className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-400 hover:text-white"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-2 gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFocusedRoomLoc(null);
+                                    setActiveTab('meetings');
+                                  }}
+                                  className="min-h-[38px] px-2.5 rounded-xl bg-[#C9A461] hover:bg-[#DFBD7A] text-[#0A0C10] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                                >
+                                  <Users className="w-3.5 h-3.5" />
+                                  <span>Live Boardroom</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectCameraPreset('eyelevel')}
+                                  className="min-h-[38px] px-2.5 rounded-xl bg-[#1C2333] hover:bg-[#252E42] border border-white/[0.1] text-zinc-100 text-xs font-medium inline-flex items-center justify-center gap-1.5"
+                                >
+                                  <Camera className="w-3.5 h-3.5 text-[#E8D2A3]" />
+                                  <span>Eye-Level View</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        const dept = departments.find((d) => d.id === focusedRoomLoc);
+                        if (!dept) return null;
+                        const deptEmps = employees.filter((e) => e.departmentId === dept.id);
+                        const activeInDept = deptEmps.filter((e) => e.status !== 'idle').length;
+                        const mgr = employees.find((e) => e.id === dept.managerId);
+
+                        return (
+                          <div className="bg-[#12161F]/96 border border-white/[0.15] rounded-2xl p-3.5 shadow-2xl shadow-black/80 space-y-2.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-[11px] font-mono uppercase tracking-wider text-zinc-400">
+                                  {deptEmps.length} AI Staff · {activeInDept} Active
+                                </p>
+                                <p className="font-display text-sm font-semibold text-white truncate">
+                                  {dept.name} Wing
+                                </p>
+                                {mgr && (
+                                  <p className="text-xs text-zinc-400 truncate">
+                                    Lead: <span className="text-[#D8BC82]">{mgr.name}</span>
+                                  </p>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setFocusedRoomLoc(null)}
+                                aria-label="Close wing card"
+                                className="w-8 h-8 flex items-center justify-center rounded-lg text-zinc-400 hover:text-white shrink-0"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              {mgr && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setFocusedRoomLoc(null);
+                                    handleSelectEmployee(mgr.id, true, true);
+                                  }}
+                                  className="min-h-[38px] px-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-100 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                                >
+                                  <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate">Talk to {mgr.name.split(' ')[0]}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setFocusedRoomLoc(null);
+                                  setActiveTab('tasks');
+                                }}
+                                className="min-h-[38px] px-2.5 rounded-xl bg-[#C9A461] hover:bg-[#DFBD7A] text-[#0A0C10] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                              >
+                                <Briefcase className="w-3.5 h-3.5 shrink-0" />
+                                <span>Assign Task</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
 
                 {/* Mobile & Tablet Floating Employee Peek Card (Appears cleanly on 3D tap) */}
                 <AnimatePresence>

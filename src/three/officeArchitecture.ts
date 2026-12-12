@@ -250,13 +250,13 @@ export function buildOfficeArchitecture(
     new THREE.MeshPhysicalMaterial({
       map: textures.slateFloorMap,
       normalMap: textures.slateFloorNormalMap,
-      normalScale: new THREE.Vector2(0.45, 0.45),
+      normalScale: new THREE.Vector2(0.42, 0.42),
       roughnessMap: textures.slateFloorRoughnessMap,
-      roughness: 0.72,
-      metalness: 0.06,
-      clearcoat: isSoftwareGl ? 0 : 0.24,
-      clearcoatRoughness: 0.28,
-      envMapIntensity: 0.65,
+      roughness: 0.44,
+      metalness: 0.08,
+      clearcoat: isSoftwareGl ? 0 : 0.54,
+      clearcoatRoughness: 0.16,
+      envMapIntensity: 1.05,
     })
   );
 
@@ -264,13 +264,13 @@ export function buildOfficeArchitecture(
     new THREE.MeshPhysicalMaterial({
       map: textures.walnutFloorMap,
       normalMap: textures.walnutFloorNormalMap,
-      normalScale: new THREE.Vector2(0.5, 0.5),
+      normalScale: new THREE.Vector2(0.45, 0.45),
       roughnessMap: textures.walnutFloorRoughnessMap,
-      roughness: 0.62,
-      metalness: 0.05,
-      clearcoat: isSoftwareGl ? 0 : 0.36,
-      clearcoatRoughness: 0.22,
-      envMapIntensity: 0.68,
+      roughness: 0.36,
+      metalness: 0.06,
+      clearcoat: isSoftwareGl ? 0 : 0.62,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 1.1,
     })
   );
 
@@ -309,17 +309,17 @@ export function buildOfficeArchitecture(
 
   const glassMat = trackMat(
     new THREE.MeshPhysicalMaterial({
-      color: 0xd4e9fc,
-      roughness: 0.05,
-      metalness: 0.04,
-      ior: 1.5,
-      reflectivity: 0.9,
+      color: 0xd8ecff,
+      roughness: 0.04,
+      metalness: 0.05,
+      ior: 1.52,
+      reflectivity: 1.0,
       transparent: true,
-      opacity: isSoftwareGl ? 0.17 : 0.19,
+      opacity: isSoftwareGl ? 0.18 : 0.22,
       depthWrite: false,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.05,
-      envMapIntensity: 1.45,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.85,
     })
   );
 
@@ -1392,6 +1392,21 @@ export function buildOfficeArchitecture(
   tableGroup.position.set(crCx, 0.06, crCz);
   group.add(tableGroup);
 
+  const boardroomTableShadow = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(8.2, 5.6)),
+    trackMat(
+      new THREE.MeshBasicMaterial({
+        map: textures.contactShadowMap,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.44,
+      })
+    )
+  );
+  boardroomTableShadow.rotation.x = -Math.PI / 2;
+  boardroomTableShadow.position.set(crCx, 0.085, crCz);
+  group.add(boardroomTableShadow);
+
   // 10 Real Executive Leather Chairs around the Conference Table
   const dummyCeo = employees[0];
   if (dummyCeo) {
@@ -1439,6 +1454,21 @@ export function buildOfficeArchitecture(
 
   if (ceo) {
     const ceoPos = gridToWorld(ceo.deskTile.gx, ceo.deskTile.gy, new THREE.Vector3());
+    const ceoDeskShadow = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(4.4, 2.4)),
+      trackMat(
+        new THREE.MeshBasicMaterial({
+          map: textures.contactShadowMap,
+          transparent: true,
+          depthWrite: false,
+          opacity: 0.44,
+        })
+      )
+    );
+    ceoDeskShadow.rotation.x = -Math.PI / 2;
+    ceoDeskShadow.position.set(ceoPos.x, 0.065, ceoPos.z + 0.4);
+    group.add(ceoDeskShadow);
+
     const ceoDeskGroup = new THREE.Group();
     ceoDeskGroup.position.set(ceoPos.x, 0.05, ceoPos.z);
 
@@ -1603,7 +1633,7 @@ export function buildOfficeArchitecture(
         map: textures.contactShadowMap,
         transparent: true,
         depthWrite: false,
-        opacity: 0.32,
+        opacity: 0.46,
       })
     ),
     deskCount
